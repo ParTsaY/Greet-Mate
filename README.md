@@ -24,7 +24,7 @@ Set-Location ..
 
 ### Android
 
-Запустите сервер по инструкции выше. В каталоге `mobile` выполните:
+В Android Studio SDK Manager установите Android SDK Platform 36, Build-Tools 36.0.0 и NDK 28.2.13676358. Для сборки потребуется принять лицензии Android SDK. Запустите сервер по инструкции выше. В каталоге `mobile` выполните:
 
 ```sh
 flutter run

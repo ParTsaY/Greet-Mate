@@ -219,65 +219,84 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final wide = MediaQuery.sizeOf(context).width >= 720;
     return PageWidth(
-      child: ListView(
-        padding: const EdgeInsets.only(top: 22, bottom: 20),
+      child: Column(
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.only(top: 22, bottom: 12),
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    Text(
-                      _blind ? 'Blind Chemistry' : 'Люди рядом',
-                      style: theme.textTheme.headlineMedium,
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _blind ? 'Blind Chemistry' : 'Люди рядом',
+                            style: theme.textTheme.headlineMedium,
+                          ),
+                          if (_active)
+                            Text(
+                              '${widget.profile['city']} · ${(widget.catalogue['goals'] as Json)[widget.profile['goal']]}',
+                              style: theme.textTheme.bodyMedium,
+                            ),
+                        ],
+                      ),
                     ),
                     if (_active)
-                      Text(
-                        '${widget.profile['city']} · ${(widget.catalogue['goals'] as Json)[widget.profile['goal']]}',
-                        style: theme.textTheme.bodyMedium,
+                      IconButton.filledTonal(
+                        tooltip: 'Фильтры',
+                        onPressed: _reacting ? null : _editFilters,
+                        icon: const Icon(Icons.tune_rounded),
                       ),
                   ],
                 ),
-              ),
-              if (_active)
-                IconButton.filledTonal(
-                  tooltip: 'Фильтры',
-                  onPressed: _reacting ? null : _editFilters,
-                  icon: const Icon(Icons.tune_rounded),
-                ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          if (_active) ...[
-            Align(
-              alignment: Alignment.centerLeft,
-              child: SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'NORMAL', label: Text('Обычный')),
-                  ButtonSegment(value: 'BLIND', label: Text('Blind Chemistry')),
+                const SizedBox(height: 16),
+                if (_active) ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'NORMAL', label: Text('Обычный')),
+                        ButtonSegment(
+                          value: 'BLIND',
+                          label: Text('Blind Chemistry'),
+                        ),
+                      ],
+                      selected: {_mode},
+                      onSelectionChanged: _reacting
+                          ? null
+                          : (modes) {
+                              if (_mode == modes.first) return;
+                              setState(() => _mode = modes.first);
+                              _load();
+                            },
+                    ),
+                  ),
+                  const SizedBox(height: 15),
                 ],
-                selected: {_mode},
-                onSelectionChanged: _reacting
-                    ? null
-                    : (modes) {
-                        if (_mode == modes.first) return;
-                        setState(() => _mode = modes.first);
-                        _load();
-                      },
-              ),
+                _content(wide: wide),
+              ],
             ),
-            const SizedBox(height: 15),
-          ],
-          _content(),
+          ),
+          if (!wide &&
+              _active &&
+              !_loading &&
+              _error == null &&
+              _cards.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 7, bottom: 9),
+              child: _reactionButtons(),
+            ),
         ],
       ),
     );
   }
 
-  Widget _content() {
+  Widget _content({required bool wide}) {
     if (!_active) {
       return StatusPanel(
         icon: Icons.person_add_alt_1_outlined,
@@ -343,14 +362,13 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
         angle: disableMotion ? 0 : (_drag / 1000).clamp(-.20, .20),
         child: Panel(
           padding: const EdgeInsets.all(10),
-          child: LayoutBuilder(
-            builder: (context, box) {
-              final wide = box.maxWidth >= 650;
+          child: Builder(
+            builder: (context) {
               final portrait = ClipRRect(
                 borderRadius: BorderRadius.circular(17),
                 child: SizedBox(
                   width: wide ? 358 : double.infinity,
-                  height: wide ? 405 : 300,
+                  height: wide ? 405 : 275,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -410,39 +428,10 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                       person: person,
                       goals: widget.catalogue['goals'] as Json,
                     ),
-                    const SizedBox(height: 20),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: _reacting ? null : () => _react('PASS'),
-                            style: OutlinedButton.styleFrom(
-                              minimumSize: const Size(0, 48),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 10,
-                              ),
-                            ),
-                            icon: const Icon(Icons.close_rounded),
-                            label: const Text('Пропустить'),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: FilledButton.icon(
-                            onPressed: _reacting ? null : () => _react('LIKE'),
-                            style: FilledButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 10,
-                              ),
-                            ),
-                            icon: const Icon(Icons.favorite_rounded, size: 18),
-                            label: const Text('Лайк'),
-                          ),
-                        ),
-                      ],
-                    ),
+                    if (wide) ...[
+                      const SizedBox(height: 20),
+                      _reactionButtons(),
+                    ],
                   ],
                 ),
               );
@@ -461,6 +450,33 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
       ),
     );
   }
+
+  Widget _reactionButtons() => Row(
+    children: [
+      Expanded(
+        child: OutlinedButton.icon(
+          onPressed: _reacting ? null : () => _react('PASS'),
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(0, 48),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+          ),
+          icon: const Icon(Icons.close_rounded),
+          label: const Text('Пропустить'),
+        ),
+      ),
+      const SizedBox(width: 8),
+      Expanded(
+        child: FilledButton.icon(
+          onPressed: _reacting ? null : () => _react('LIKE'),
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+          ),
+          icon: const Icon(Icons.favorite_rounded, size: 18),
+          label: const Text('Лайк'),
+        ),
+      ),
+    ],
+  );
 }
 
 class PersonInfo extends StatelessWidget {
