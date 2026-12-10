@@ -5,6 +5,7 @@ import 'api.dart';
 import 'chat.dart';
 import 'design.dart';
 import 'discovery.dart';
+import 'orbit.dart';
 
 void main() => runApp(const GreetMateApp());
 
@@ -19,7 +20,7 @@ class _GreetMateAppState extends State<GreetMateApp> {
   final _api = Api();
   Json? _profile;
   Json? _catalogue;
-  ThemeMode _theme = ThemeMode.system;
+  ThemeMode _theme = ThemeMode.dark;
 
   Future<void> _signIn(String token) async {
     _api.token = token;
@@ -112,7 +113,19 @@ class _Home extends StatefulWidget {
   State<_Home> createState() => _HomeState();
 }
 
-class _HomeState extends State<_Home> {
+class _HomeState extends State<_Home> with SingleTickerProviderStateMixin {
+  late final AnimationController _tabMotion = AnimationController(
+    vsync: this,
+    value: 1,
+    duration: const Duration(milliseconds: 230),
+  );
+
+  @override
+  void dispose() {
+    _tabMotion.dispose();
+    super.dispose();
+  }
+
   int _index = 0;
   int _chatRevision = 0;
 
@@ -135,6 +148,9 @@ class _HomeState extends State<_Home> {
   ];
 
   void _select(int index) {
+    if (index != _index && !MediaQuery.disableAnimationsOf(context)) {
+      _tabMotion.forward(from: 0);
+    }
     setState(() {
       _index = index;
       if (index == 1) _chatRevision++;
@@ -147,99 +163,116 @@ class _HomeState extends State<_Home> {
     final dark = theme.brightness == Brightness.dark;
     final wide = MediaQuery.sizeOf(context).width >= 720;
     return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surface,
-                border: Border(
-                  bottom: BorderSide(
-                    color: theme.colorScheme.outlineVariant.withValues(
-                      alpha: .5,
+      body: OrbitBackdrop(
+        child: SafeArea(
+          bottom: false,
+          child: Column(
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surface,
+                  border: Border(
+                    bottom: BorderSide(
+                      color: theme.colorScheme.outlineVariant.withValues(
+                        alpha: .5,
+                      ),
+                    ),
+                  ),
+                ),
+                child: PageWidth(
+                  width: 1060,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: Row(
+                      children: [
+                        const Wordmark(),
+                        const Spacer(),
+                        if (wide) ...[
+                          for (var index = 0; index < _tabs.length; index++)
+                            TextButton.icon(
+                              onPressed: () => _select(index),
+                              icon: Icon(
+                                _index == index
+                                    ? _tabs[index].selected
+                                    : _tabs[index].icon,
+                                size: 19,
+                              ),
+                              style: TextButton.styleFrom(
+                                foregroundColor: _index == index
+                                    ? theme.colorScheme.primary
+                                    : theme.colorScheme.onSurface,
+                                backgroundColor: _index == index
+                                    ? theme.colorScheme.primaryContainer
+                                    : null,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 15,
+                                  vertical: 12,
+                                ),
+                              ),
+                              label: Text(_tabs[index].label),
+                            ),
+                          const Spacer(),
+                        ],
+                        IconButton.filledTonal(
+                          tooltip: dark ? 'Светлая тема' : 'Тёмная тема',
+                          onPressed: () => widget.onToggleTheme(!dark),
+                          icon: Icon(
+                            dark
+                                ? Icons.light_mode_outlined
+                                : Icons.dark_mode_outlined,
+                            size: 20,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
               ),
-              child: PageWidth(
-                width: 1060,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  child: Row(
+              Expanded(
+                child: AnimatedBuilder(
+                  animation: _tabMotion,
+                  builder: (context, child) {
+                    final value = Curves.easeOutCubic.transform(
+                      _tabMotion.value,
+                    );
+                    return Opacity(
+                      opacity: .7 + .3 * value,
+                      child: Transform.translate(
+                        offset: Offset(0, 7 * (1 - value)),
+                        child: child,
+                      ),
+                    );
+                  },
+                  child: IndexedStack(
+                    index: _index,
                     children: [
-                      const Wordmark(),
-                      const Spacer(),
-                      if (wide) ...[
-                        for (var index = 0; index < _tabs.length; index++)
-                          TextButton.icon(
-                            onPressed: () => _select(index),
-                            icon: Icon(
-                              _index == index
-                                  ? _tabs[index].selected
-                                  : _tabs[index].icon,
-                              size: 19,
-                            ),
-                            style: TextButton.styleFrom(
-                              foregroundColor: _index == index
-                                  ? theme.colorScheme.primary
-                                  : theme.colorScheme.onSurface,
-                              backgroundColor: _index == index
-                                  ? theme.colorScheme.primaryContainer
-                                  : null,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 15,
-                                vertical: 12,
-                              ),
-                            ),
-                            label: Text(_tabs[index].label),
-                          ),
-                        const Spacer(),
-                      ],
-                      IconButton.filledTonal(
-                        tooltip: dark ? 'Светлая тема' : 'Тёмная тема',
-                        onPressed: () => widget.onToggleTheme(!dark),
-                        icon: Icon(
-                          dark
-                              ? Icons.light_mode_outlined
-                              : Icons.dark_mode_outlined,
-                          size: 20,
-                        ),
+                      DiscoveryTab(
+                        api: widget.api,
+                        profile: widget.profile,
+                        catalogue: widget.catalogue,
+                        onProfile: () => _select(2),
+                        onMatch: (_) => setState(() => _chatRevision++),
+                      ),
+                      MatchesTab(api: widget.api, revision: _chatRevision),
+                      ProfileTab(
+                        api: widget.api,
+                        profile: widget.profile,
+                        catalogue: widget.catalogue,
+                        onChange: widget.onProfile,
+                        onLogout: () async {
+                          try {
+                            await widget.onLogout();
+                          } catch (_) {
+                            // The local session is cleared even when the server is unreachable.
+                          }
+                        },
                       ),
                     ],
                   ),
                 ),
               ),
-            ),
-            Expanded(
-              child: IndexedStack(
-                index: _index,
-                children: [
-                  DiscoveryTab(
-                    api: widget.api,
-                    profile: widget.profile,
-                    catalogue: widget.catalogue,
-                    onProfile: () => _select(2),
-                    onMatch: (_) => setState(() => _chatRevision++),
-                  ),
-                  MatchesTab(api: widget.api, revision: _chatRevision),
-                  ProfileTab(
-                    api: widget.api,
-                    profile: widget.profile,
-                    catalogue: widget.catalogue,
-                    onChange: widget.onProfile,
-                    onLogout: () async {
-                      try {
-                        await widget.onLogout();
-                      } catch (_) {
-                        // The local session is cleared even when the server is unreachable.
-                      }
-                    },
-                  ),
-                ],
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
       bottomNavigationBar: wide

@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'api.dart';
 import 'design.dart';
+import 'orbit.dart';
 
 class DiscoveryTab extends StatefulWidget {
   const DiscoveryTab({
@@ -34,6 +35,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
   Object? _error;
   int _requestNumber = 0;
   double _drag = 0;
+  int _exitDirection = 0;
 
   bool get _blind => _mode == 'BLIND';
   bool get _active => widget.profile['status'] == 'ACTIVE';
@@ -98,8 +100,12 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
   Future<void> _react(String action) async {
     if (_cards.isEmpty || _reacting || _loading) return;
     final person = _cards.first;
+    final exit = MediaQuery.disableAnimationsOf(context)
+        ? Future<void>.value()
+        : Future<void>.delayed(const Duration(milliseconds: 175));
     setState(() {
       _reacting = true;
+      _exitDirection = action == 'LIKE' ? 1 : -1;
       _drag = 0;
     });
     try {
@@ -111,10 +117,15 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
       if (!mounted) return;
       final chatId = response['chat_id'] as String?;
       if (chatId != null) widget.onMatch(chatId);
+      await exit;
+      if (!mounted) return;
       if (_cards.length == 1) {
         await _load();
       } else {
-        setState(() => _cards.removeAt(0));
+        setState(() {
+          _cards.removeAt(0);
+          _exitDirection = 0;
+        });
       }
       if (chatId != null && mounted) {
         await _showMatch(person, chatId);
@@ -122,34 +133,121 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
     } catch (error) {
       if (mounted) showError(context, error);
     } finally {
-      if (mounted) setState(() => _reacting = false);
+      if (mounted) {
+        setState(() {
+          _reacting = false;
+          _exitDirection = 0;
+        });
+      }
     }
   }
 
   Future<void> _showMatch(Json person, String chatId) async {
     final open = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        icon: Icon(
-          Icons.favorite_rounded,
-          color: Theme.of(context).colorScheme.primary,
-          size: 38,
-        ),
-        title: const Text('Это мэтч!'),
-        content: Text(
-          'У вас с пользователем ${person['name']} взаимная симпатия. Можно начать переписку.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Продолжить просмотр'),
+      builder: (context) {
+        const accent = Color(0xffe6c6ff);
+        const text = Color(0xfff9efff);
+        Widget portrait(Json profile) => Container(
+          width: 79,
+          height: 94,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(22),
+            boxShadow: const [
+              BoxShadow(color: Color(0x77c88dff), blurRadius: 16),
+            ],
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Сказать привет'),
+          foregroundDecoration: BoxDecoration(
+            border: Border.all(color: accent, width: 2),
+            borderRadius: BorderRadius.circular(22),
           ),
-        ],
-      ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(22),
+            child: Portrait(
+              api: widget.api,
+              person: _blind ? const <String, dynamic>{} : profile,
+              blind: _blind,
+              compact: true,
+            ),
+          ),
+        );
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 20,
+            vertical: 24,
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 414),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: const RadialGradient(
+                  center: Alignment(0, -.5),
+                  radius: .85,
+                  colors: [Color(0xff543379), Color(0xff261537)],
+                ),
+                border: Border.all(color: const Color(0xff8a66a1)),
+                borderRadius: BorderRadius.circular(30),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color(0x70090010),
+                    blurRadius: 42,
+                    offset: Offset(0, 15),
+                  ),
+                ],
+              ),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(19, 16, 19, 13),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    MatchOrbit(
+                      left: portrait(widget.profile),
+                      right: portrait(person),
+                    ),
+                    Text(
+                      'Это мэтч!',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(
+                        context,
+                      ).textTheme.headlineMedium!.copyWith(color: text),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'Вы и ${person['name']} понравились друг другу.',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Color(0xffe0ccec),
+                        fontSize: 15,
+                      ),
+                    ),
+                    const SizedBox(height: 22),
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: accent,
+                        foregroundColor: const Color(0xff29143e),
+                      ),
+                      onPressed: () => Navigator.pop(context, true),
+                      icon: const Icon(
+                        Icons.chat_bubble_outline_rounded,
+                        size: 19,
+                      ),
+                      label: const Text('Сказать привет'),
+                    ),
+                    const SizedBox(height: 3),
+                    TextButton(
+                      style: TextButton.styleFrom(foregroundColor: text),
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('Продолжить просмотр'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
     if (mounted && open == true) {
       Navigator.of(context).pushNamed('/chat', arguments: chatId);
@@ -221,6 +319,8 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
     final theme = Theme.of(context);
     final wide = MediaQuery.sizeOf(context).width >= 720;
     return PageWidth(
+      width: 960,
+      padding: wide ? 28 : 17,
       child: Column(
         children: [
           Expanded(
@@ -235,13 +335,18 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            _blind ? 'Blind Chemistry' : 'Люди рядом',
+                            _blind ? 'Blind Chemistry' : 'На одной волне.',
                             style: theme.textTheme.headlineMedium,
                           ),
                           if (_active)
-                            Text(
-                              '${widget.profile['city']} · ${(widget.catalogue['goals'] as Json)[widget.profile['goal']]}',
-                              style: theme.textTheme.bodyMedium,
+                            Padding(
+                              padding: const EdgeInsets.only(top: 7),
+                              child: Text(
+                                '${widget.profile['city']} · ${(widget.catalogue['goals'] as Json)[widget.profile['goal']]}',
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
                             ),
                         ],
                       ),
@@ -278,7 +383,37 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                   ),
                   const SizedBox(height: 15),
                 ],
-                _content(wide: wide),
+                AnimatedSwitcher(
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 240),
+                  switchInCurve: Curves.easeOutCubic,
+                  layoutBuilder: (current, previous) => Stack(
+                    alignment: Alignment.topCenter,
+                    children: [
+                      for (final child in previous)
+                        Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          child: IgnorePointer(child: child),
+                        ),
+                      ?current,
+                    ],
+                  ),
+                  transitionBuilder: (child, animation) =>
+                      FadeTransition(opacity: animation, child: child),
+                  child: KeyedSubtree(
+                    key: ValueKey((
+                      _mode,
+                      _cards.firstOrNull?['id'],
+                      _loading,
+                      _error,
+                      _active,
+                    )),
+                    child: _content(wide: wide),
+                  ),
+                ),
               ],
             ),
           ),
@@ -346,105 +481,191 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
     }
     final person = _cards.first;
     final disableMotion = MediaQuery.disableAnimationsOf(context);
-    return GestureDetector(
-      onHorizontalDragUpdate: _reacting
-          ? null
-          : (event) => setState(() => _drag += event.delta.dx),
-      onHorizontalDragCancel: () => setState(() => _drag = 0),
-      onHorizontalDragEnd: _reacting
-          ? null
-          : (_) {
-              final value = _drag;
-              setState(() => _drag = 0);
-              if (value.abs() >= 74) _react(value > 0 ? 'LIKE' : 'PASS');
-            },
-      child: Transform.rotate(
-        angle: disableMotion ? 0 : (_drag / 1000).clamp(-.20, .20),
-        child: Panel(
-          padding: const EdgeInsets.all(10),
-          child: Builder(
-            builder: (context) {
-              final portrait = ClipRRect(
-                borderRadius: BorderRadius.circular(17),
-                child: SizedBox(
-                  width: wide ? 358 : double.infinity,
-                  height: wide ? 405 : 275,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      Portrait(
-                        key: ValueKey('${person['id']}:$_mode'),
-                        api: widget.api,
-                        person: person,
-                        blind: _blind,
-                      ),
-                      Positioned(
-                        left: 12,
-                        top: 12,
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: const Color(0xc226143d),
-                            borderRadius: BorderRadius.circular(20),
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 5,
+    return AnimatedSlide(
+      offset: disableMotion ? Offset.zero : Offset(_exitDirection * .33, 0),
+      duration: disableMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 190),
+      curve: Curves.easeOutCubic,
+      child: AnimatedOpacity(
+        opacity: disableMotion || _exitDirection == 0 ? 1 : .22,
+        duration: disableMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 150),
+        child: GestureDetector(
+          onHorizontalDragUpdate: _reacting
+              ? null
+              : (event) => setState(() => _drag += event.delta.dx),
+          onHorizontalDragCancel: () => setState(() => _drag = 0),
+          onHorizontalDragEnd: _reacting
+              ? null
+              : (_) {
+                  final value = _drag;
+                  setState(() => _drag = 0);
+                  if (value.abs() >= 74) _react(value > 0 ? 'LIKE' : 'PASS');
+                },
+          child: Transform.translate(
+            offset: disableMotion
+                ? Offset.zero
+                : Offset((_drag * .6).clamp(-100.0, 100.0), 0),
+            child: Transform.rotate(
+              angle: disableMotion ? 0 : (_drag / 1000).clamp(-.20, .20),
+              child: Panel(
+                padding: EdgeInsets.all(wide ? 12 : 7),
+                child: Builder(
+                  builder: (context) {
+                    final portrait = ClipRRect(
+                      borderRadius: BorderRadius.circular(22),
+                      child: SizedBox(
+                        width: wide ? 350 : double.infinity,
+                        height: wide
+                            ? 438
+                            : (MediaQuery.sizeOf(context).height * .45).clamp(
+                                268.0,
+                                432.0,
+                              ),
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            Portrait(
+                              key: ValueKey('${person['id']}:$_mode'),
+                              api: widget.api,
+                              person: person,
+                              blind: _blind,
                             ),
-                            child: Text(
-                              _blind
-                                  ? 'Фото скрыто'
-                                  : (widget.profile['demo'] == true
-                                        ? 'Демо-анкета'
-                                        : person['city'] as String),
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w700,
-                                fontSize: 12,
+                            const DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    Color(0x3014091f),
+                                    Colors.transparent,
+                                    Color(0xeb170c24),
+                                  ],
+                                  stops: [0, .45, 1],
+                                ),
                               ),
                             ),
+                            if (!wide)
+                              Positioned(
+                                left: 16,
+                                bottom: 17,
+                                right: 66,
+                                child: Text(
+                                  '${person['name']}, ${person['age']}',
+                                  style: Theme.of(context).textTheme.titleLarge
+                                      ?.copyWith(
+                                        color: Colors.white,
+                                        fontSize: 30,
+                                        letterSpacing: -1,
+                                      ),
+                                ),
+                              ),
+                            if (_drag.abs() > 19 || _exitDirection != 0)
+                              Positioned(
+                                top: 52,
+                                left: 15,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xff29163c),
+                                    border: Border.all(
+                                      color: const Color(0xffd5afff),
+                                    ),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 13,
+                                      vertical: 7,
+                                    ),
+                                    child: Text(
+                                      (_exitDirection == 0
+                                              ? _drag > 0
+                                              : _exitDirection > 0)
+                                          ? 'Лайк'
+                                          : 'Дальше',
+                                      style: const TextStyle(
+                                        color: Color(0xffe8cbff),
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            Positioned(
+                              left: 12,
+                              top: 12,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: const Color(0xc226143d),
+                                  borderRadius: BorderRadius.circular(20),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  child: Text(
+                                    _blind
+                                        ? 'Фото скрыто'
+                                        : (widget.profile['demo'] == true
+                                              ? 'Демо-анкета'
+                                              : person['city'] as String),
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              right: 12,
+                              bottom: 12,
+                              child: IconButton.filledTonal(
+                                tooltip: 'Открыть анкету',
+                                onPressed: _reacting
+                                    ? null
+                                    : () => _details(person),
+                                icon: const Icon(Icons.north_east_rounded),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                    final info = Padding(
+                      padding: EdgeInsets.all(wide ? 26 : 11),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          PersonInfo(
+                            person: person,
+                            goals: widget.catalogue['goals'] as Json,
+                            showTitle: wide,
                           ),
-                        ),
+                          if (wide) ...[
+                            const SizedBox(height: 20),
+                            _reactionButtons(),
+                          ],
+                        ],
                       ),
-                      Positioned(
-                        right: 12,
-                        bottom: 12,
-                        child: IconButton.filledTonal(
-                          tooltip: 'Открыть анкету',
-                          onPressed: _reacting ? null : () => _details(person),
-                          icon: const Icon(Icons.north_east_rounded),
-                        ),
-                      ),
-                    ],
-                  ),
+                    );
+                    return wide
+                        ? Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              portrait,
+                              Expanded(child: info),
+                            ],
+                          )
+                        : Column(children: [portrait, info]);
+                  },
                 ),
-              );
-              final info = Padding(
-                padding: EdgeInsets.all(wide ? 26 : 11),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    PersonInfo(
-                      person: person,
-                      goals: widget.catalogue['goals'] as Json,
-                    ),
-                    if (wide) ...[
-                      const SizedBox(height: 20),
-                      _reactionButtons(),
-                    ],
-                  ],
-                ),
-              );
-              return wide
-                  ? Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        portrait,
-                        Expanded(child: info),
-                      ],
-                    )
-                  : Column(children: [portrait, info]);
-            },
+              ),
+            ),
           ),
         ),
       ),
@@ -480,9 +701,15 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
 }
 
 class PersonInfo extends StatelessWidget {
-  const PersonInfo({super.key, required this.person, required this.goals});
+  const PersonInfo({
+    super.key,
+    required this.person,
+    required this.goals,
+    this.showTitle = true,
+  });
   final Json person;
   final Json goals;
+  final bool showTitle;
 
   @override
   Widget build(BuildContext context) {
@@ -492,11 +719,13 @@ class PersonInfo extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          '${person['name']}, ${person['age']}',
-          style: theme.textTheme.headlineMedium,
-        ),
-        const SizedBox(height: 5),
+        if (showTitle) ...[
+          Text(
+            '${person['name']}, ${person['age']}',
+            style: theme.textTheme.headlineMedium,
+          ),
+          const SizedBox(height: 5),
+        ],
         Text(
           '${person['city']} · ${goals[person['goal']]}',
           style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700),

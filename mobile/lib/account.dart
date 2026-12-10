@@ -3,6 +3,7 @@ import 'package:image_picker/image_picker.dart';
 
 import 'api.dart';
 import 'design.dart';
+import 'orbit.dart';
 
 class WelcomePage extends StatefulWidget {
   const WelcomePage({super.key, required this.api, required this.onSession});
@@ -73,190 +74,196 @@ class _WelcomePageState extends State<WelcomePage> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return Scaffold(
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(vertical: 28),
-          child: PageWidth(
-            width: 1010,
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final wide = constraints.maxWidth >= 760;
-                final form = Panel(
-                  padding: const EdgeInsets.all(26),
-                  child: AutofillGroup(
-                    child: Form(
-                      key: _form,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Text(
-                            _register ? 'Создать аккаунт' : 'Войти',
-                            style: theme.textTheme.headlineMedium,
-                          ),
-                          const SizedBox(height: 20),
-                          TextFormField(
-                            controller: _email,
-                            enabled: !_busy,
-                            keyboardType: TextInputType.emailAddress,
-                            textInputAction: TextInputAction.next,
-                            autofillHints: const [AutofillHints.email],
-                            decoration: const InputDecoration(
-                              labelText: 'Электронная почта',
+      body: OrbitBackdrop(
+        showOrbits: true,
+        child: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(vertical: 28),
+            child: PageWidth(
+              width: 1010,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final wide = constraints.maxWidth >= 760;
+                  final form = Panel(
+                    padding: const EdgeInsets.all(26),
+                    child: AutofillGroup(
+                      child: Form(
+                        key: _form,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              _register ? 'Создать аккаунт' : 'Войти',
+                              style: theme.textTheme.titleLarge,
                             ),
-                            validator: (value) => (value ?? '').contains('@')
-                                ? null
-                                : 'Введите email',
-                          ),
-                          const SizedBox(height: 12),
-                          TextFormField(
-                            controller: _password,
-                            enabled: !_busy,
-                            obscureText: true,
-                            autofillHints: [
-                              _register
-                                  ? AutofillHints.newPassword
-                                  : AutofillHints.password,
-                            ],
-                            decoration: const InputDecoration(
-                              labelText: 'Пароль',
+                            const SizedBox(height: 20),
+                            TextFormField(
+                              controller: _email,
+                              enabled: !_busy,
+                              keyboardType: TextInputType.emailAddress,
+                              textInputAction: TextInputAction.next,
+                              autofillHints: const [AutofillHints.email],
+                              decoration: const InputDecoration(
+                                labelText: 'Электронная почта',
+                              ),
+                              validator: (value) => (value ?? '').contains('@')
+                                  ? null
+                                  : 'Введите email',
                             ),
-                            validator: (value) =>
-                                (value?.runes.length ?? 0) >= 12
-                                ? null
-                                : 'Минимум 12 символов',
-                            onFieldSubmitted: (_) {
-                              if (!_register) _submit();
-                            },
-                          ),
-                          if (_register) ...[
                             const SizedBox(height: 12),
                             TextFormField(
-                              controller: _birth,
+                              controller: _password,
                               enabled: !_busy,
-                              keyboardType: TextInputType.datetime,
+                              obscureText: true,
+                              autofillHints: [
+                                _register
+                                    ? AutofillHints.newPassword
+                                    : AutofillHints.password,
+                              ],
                               decoration: const InputDecoration(
-                                labelText: 'Дата рождения',
-                                hintText: 'ГГГГ-ММ-ДД',
+                                labelText: 'Пароль',
                               ),
                               validator: (value) =>
-                                  RegExp(
-                                    r'^\d{4}-\d{2}-\d{2}$',
-                                  ).hasMatch(value?.trim() ?? '')
+                                  (value?.runes.length ?? 0) >= 12
                                   ? null
-                                  : 'Укажите дату в формате ГГГГ-ММ-ДД',
+                                  : 'Минимум 12 символов',
+                              onFieldSubmitted: (_) {
+                                if (!_register) _submit();
+                              },
                             ),
-                            const SizedBox(height: 8),
-                            CheckboxListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text(
-                                'Согласен на хранение анкеты и переписки в локальной базе прототипа.',
+                            if (_register) ...[
+                              const SizedBox(height: 12),
+                              TextFormField(
+                                controller: _birth,
+                                enabled: !_busy,
+                                keyboardType: TextInputType.datetime,
+                                decoration: const InputDecoration(
+                                  labelText: 'Дата рождения',
+                                  hintText: 'ГГГГ-ММ-ДД',
+                                ),
+                                validator: (value) =>
+                                    RegExp(
+                                      r'^\d{4}-\d{2}-\d{2}$',
+                                    ).hasMatch(value?.trim() ?? '')
+                                    ? null
+                                    : 'Укажите дату в формате ГГГГ-ММ-ДД',
                               ),
-                              controlAffinity: ListTileControlAffinity.leading,
-                              value: _consent,
-                              onChanged: _busy
-                                  ? null
-                                  : (value) =>
-                                        setState(() => _consent = value!),
-                            ),
-                            CheckboxListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text(
-                                'Мне есть 18 лет. Использую только тестовые данные.',
+                              const SizedBox(height: 8),
+                              CheckboxListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text(
+                                  'Согласен на хранение анкеты и переписки в локальной базе прототипа.',
+                                ),
+                                controlAffinity:
+                                    ListTileControlAffinity.leading,
+                                value: _consent,
+                                onChanged: _busy
+                                    ? null
+                                    : (value) =>
+                                          setState(() => _consent = value!),
                               ),
-                              controlAffinity: ListTileControlAffinity.leading,
-                              value: _rules,
-                              onChanged: _busy
-                                  ? null
-                                  : (value) => setState(() => _rules = value!),
-                            ),
-                          ],
-                          if (_error != null) ...[
-                            const SizedBox(height: 10),
-                            Semantics(
-                              liveRegion: true,
+                              CheckboxListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text(
+                                  'Мне есть 18 лет. Использую только тестовые данные.',
+                                ),
+                                controlAffinity:
+                                    ListTileControlAffinity.leading,
+                                value: _rules,
+                                onChanged: _busy
+                                    ? null
+                                    : (value) =>
+                                          setState(() => _rules = value!),
+                              ),
+                            ],
+                            if (_error != null) ...[
+                              const SizedBox(height: 10),
+                              Semantics(
+                                liveRegion: true,
+                                child: Text(
+                                  _error!,
+                                  style: TextStyle(color: colors.error),
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 18),
+                            FilledButton(
+                              onPressed: _busy ? null : _submit,
                               child: Text(
-                                _error!,
-                                style: TextStyle(color: colors.error),
+                                _busy
+                                    ? 'Подключаемся…'
+                                    : (_register
+                                          ? 'Зарегистрироваться'
+                                          : 'Войти'),
+                              ),
+                            ),
+                            const SizedBox(height: 7),
+                            TextButton(
+                              onPressed: _busy
+                                  ? null
+                                  : () => setState(() {
+                                      _register = !_register;
+                                      _error = null;
+                                    }),
+                              child: Text(
+                                _register
+                                    ? 'У меня уже есть аккаунт'
+                                    : 'Создать аккаунт',
                               ),
                             ),
                           ],
-                          const SizedBox(height: 18),
-                          FilledButton(
-                            onPressed: _busy ? null : _submit,
-                            child: Text(
-                              _busy
-                                  ? 'Подключаемся…'
-                                  : (_register
-                                        ? 'Зарегистрироваться'
-                                        : 'Войти'),
-                            ),
-                          ),
-                          const SizedBox(height: 7),
-                          TextButton(
-                            onPressed: _busy
-                                ? null
-                                : () => setState(() {
-                                    _register = !_register;
-                                    _error = null;
-                                  }),
-                            child: Text(
-                              _register
-                                  ? 'У меня уже есть аккаунт'
-                                  : 'Создать аккаунт',
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
-                  ),
-                );
-                final intro = Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Знакомства\nна одной волне',
-                      style: theme.textTheme.displaySmall,
-                    ),
-                    const SizedBox(height: 14),
-                    Text(
-                      'Находите людей рядом по интересам, общайтесь и планируйте встречи.',
-                      style: theme.textTheme.bodyLarge,
-                    ),
-                    const SizedBox(height: 22),
-                    FilledButton.icon(
-                      onPressed: _busy ? null : () => _submit(demo: true),
-                      icon: const Icon(Icons.auto_awesome_rounded, size: 20),
-                      label: const Text('Попробовать демо'),
-                    ),
-                    const SizedBox(height: 9),
-                    Text(
-                      'Без регистрации · вымышленные анкеты',
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  ],
-                );
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Wordmark(),
-                    SizedBox(height: wide ? 64 : 32),
-                    if (wide)
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          Expanded(child: intro),
-                          const SizedBox(width: 58),
-                          Expanded(child: form),
-                        ],
-                      )
-                    else
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [intro, const SizedBox(height: 28), form],
+                  );
+                  final intro = Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'На одной\nволне.',
+                        style: theme.textTheme.displaySmall,
                       ),
-                  ],
-                );
-              },
+                      const SizedBox(height: 14),
+                      Text(
+                        'Знакомьтесь с людьми из своего города, с которыми есть о чём поговорить.',
+                        style: theme.textTheme.bodyLarge,
+                      ),
+                      const SizedBox(height: 22),
+                      FilledButton.icon(
+                        onPressed: _busy ? null : () => _submit(demo: true),
+                        icon: const Icon(Icons.auto_awesome_rounded, size: 20),
+                        label: const Text('Попробовать демо'),
+                      ),
+                      const SizedBox(height: 9),
+                      Text(
+                        'Без регистрации · вымышленные анкеты',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ],
+                  );
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Wordmark(),
+                      SizedBox(height: wide ? 64 : 32),
+                      if (wide)
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Expanded(child: intro),
+                            const SizedBox(width: 58),
+                            Expanded(child: form),
+                          ],
+                        )
+                      else
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [intro, const SizedBox(height: 28), form],
+                        ),
+                    ],
+                  );
+                },
+              ),
             ),
           ),
         ),
@@ -360,14 +367,38 @@ class _ProfileTabState extends State<ProfileTab> {
           Panel(
             child: Column(
               children: [
-                ClipOval(
-                  child: SizedBox.square(
-                    dimension: 78,
-                    child: Portrait(
-                      api: widget.api,
-                      person: profile,
-                      compact: true,
-                    ),
+                SizedBox(
+                  height: 111,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    fit: StackFit.expand,
+                    children: [
+                      OrbitArt(color: theme.colorScheme.primary),
+                      Center(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: theme.colorScheme.primary,
+                              width: 2,
+                            ),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: ClipOval(
+                              child: SizedBox.square(
+                                dimension: 81,
+                                child: Portrait(
+                                  api: widget.api,
+                                  person: profile,
+                                  compact: true,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -396,14 +427,26 @@ class _ProfileTabState extends State<ProfileTab> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  'Анкета заполнена на $completion%',
-                  style: theme.textTheme.titleLarge,
-                ),
-                const SizedBox(height: 10),
-                LinearProgressIndicator(
-                  value: completion / 100,
-                  borderRadius: BorderRadius.circular(8),
+                TweenAnimationBuilder<double>(
+                  tween: Tween(end: completion.toDouble()),
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 430),
+                  curve: Curves.easeOutCubic,
+                  builder: (context, value, _) => Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'Анкета заполнена на ${value.round()}%',
+                        style: theme.textTheme.titleLarge,
+                      ),
+                      const SizedBox(height: 10),
+                      LinearProgressIndicator(
+                        value: value / 100,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                    ],
+                  ),
                 ),
                 if (!active) ...[
                   const SizedBox(height: 8),
