@@ -3,10 +3,11 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 
 import 'api.dart';
+import 'orbit.dart';
 
-const purple = Color(0xff6632ce);
+const purple = Color(0xff6533b2);
 const ink = Color(0xff201633);
-const pale = Color(0xfff8f5ff);
+const pale = Color(0xfffaf6ff);
 const lavender = Color(0xffe9dfff);
 
 ThemeData appTheme(Brightness brightness) {
@@ -14,15 +15,41 @@ ThemeData appTheme(Brightness brightness) {
   final colors = ColorScheme.fromSeed(
     seedColor: purple,
     brightness: brightness,
-    primary: dark ? const Color(0xffd3b1ff) : purple,
-    surface: dark ? const Color(0xff231239) : Colors.white,
+    primary: dark ? const Color(0xffddbcff) : purple,
+    onPrimary: dark ? const Color(0xff26123a) : Colors.white,
+    primaryContainer: dark ? const Color(0xff41295b) : const Color(0xffead9ff),
+    onPrimaryContainer: dark
+        ? const Color(0xffeed9ff)
+        : const Color(0xff331452),
+    secondaryContainer: dark
+        ? const Color(0xff39264c)
+        : const Color(0xffebddfa),
+    surfaceContainerHigh: dark
+        ? const Color(0xff2d1e3d)
+        : const Color(0xfff0e5f9),
+    outlineVariant: dark ? const Color(0xff554065) : const Color(0xffdecce9),
+    surface: dark ? const Color(0xff22162e) : Colors.white,
     onSurface: dark ? const Color(0xfff6efff) : ink,
   );
   final base = ThemeData(
     useMaterial3: true,
     fontFamily: 'Manrope',
     colorScheme: colors,
-    scaffoldBackgroundColor: dark ? const Color(0xff150d21) : pale,
+    scaffoldBackgroundColor: dark ? const Color(0xff140c1f) : pale,
+    appBarTheme: AppBarTheme(
+      backgroundColor: dark ? const Color(0xff140c1f) : pale,
+      scrolledUnderElevation: 0,
+    ),
+    navigationBarTheme: NavigationBarThemeData(
+      height: 66,
+      backgroundColor: colors.surface,
+      elevation: 0,
+      indicatorColor: colors.primaryContainer,
+      labelTextStyle: const WidgetStatePropertyAll(
+        TextStyle(fontWeight: FontWeight.w800, fontSize: 12),
+      ),
+    ),
+    snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         minimumSize: const Size(64, 48),
@@ -43,17 +70,17 @@ ThemeData appTheme(Brightness brightness) {
   return base.copyWith(
     textTheme: base.textTheme.copyWith(
       displaySmall: TextStyle(
-        fontFamily: 'Manrope',
+        fontFamily: 'Unbounded',
         color: colors.onSurface,
-        fontSize: 43,
-        height: 1.04,
+        fontSize: 38,
+        height: 1.16,
         fontWeight: FontWeight.w900,
-        letterSpacing: -1.8,
+        letterSpacing: -1.7,
       ),
       headlineMedium: TextStyle(
-        fontFamily: 'Manrope',
+        fontFamily: 'Unbounded',
         color: colors.onSurface,
-        fontSize: 32,
+        fontSize: 27,
         height: 1.12,
         fontWeight: FontWeight.w900,
         letterSpacing: -.9,
@@ -93,7 +120,14 @@ class Wordmark extends StatelessWidget {
           width: 38,
           height: 38,
           decoration: BoxDecoration(
-            color: colors.primary,
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                colors.primary,
+                Color.lerp(colors.primary, colors.primaryContainer, .35)!,
+              ],
+            ),
             borderRadius: BorderRadius.circular(13),
           ),
           child: Icon(
@@ -158,7 +192,17 @@ class Panel extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: colors.surface,
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            Color.alphaBlend(
+              colors.primary.withValues(alpha: .045),
+              colors.surface,
+            ),
+            colors.surface,
+          ],
+        ),
         border: Border.all(color: colors.outlineVariant.withValues(alpha: .65)),
         borderRadius: BorderRadius.circular(24),
       ),
@@ -279,7 +323,8 @@ class _PortraitState extends State<Portrait> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (!widget.compact) const CustomPaint(painter: _OrbitPainter()),
+          if (!widget.compact)
+            const OrbitArt(color: Color(0xffe6c6ff), background: true),
           Center(
             child: hidden
                 ? Icon(
@@ -316,27 +361,6 @@ class _PortraitState extends State<Portrait> {
 
   String _initial(String name) =>
       name.trim().isEmpty ? '✦' : name.trim().characters.first.toUpperCase();
-}
-
-class _OrbitPainter extends CustomPainter {
-  const _OrbitPainter();
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = Colors.white.withValues(alpha: .2)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1;
-    for (final scale in [.47, .61, .75, .89]) {
-      canvas.drawCircle(
-        Offset(size.width * .79, size.height * .20),
-        size.shortestSide * scale,
-        paint,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(_OrbitPainter oldDelegate) => false;
 }
 
 void showError(BuildContext context, Object error) {
