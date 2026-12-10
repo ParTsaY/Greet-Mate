@@ -29,7 +29,12 @@ class _MatchesTabState extends State<MatchesTab> {
     if (oldWidget.revision != widget.revision) _load();
   }
 
-  void _load() => setState(() => _result = widget.api.call('GET', '/chats'));
+  void _load() {
+    final result = widget.api.call('GET', '/chats');
+    setState(() {
+      _result = result;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
