@@ -6,9 +6,15 @@ import 'api.dart';
 import 'design.dart';
 
 class MatchesTab extends StatefulWidget {
-  const MatchesTab({super.key, required this.api, required this.revision});
+  const MatchesTab({
+    super.key,
+    required this.api,
+    required this.revision,
+    required this.active,
+  });
   final Api api;
   final int revision;
+  final bool active;
 
   @override
   State<MatchesTab> createState() => _MatchesTabState();
@@ -16,11 +22,24 @@ class MatchesTab extends StatefulWidget {
 
 class _MatchesTabState extends State<MatchesTab> {
   late Future<Json> _result;
+  late final Timer _refreshTimer;
+  bool _refreshing = false;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _refreshTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (widget.active && ModalRoute.isCurrentOf(context) == true) {
+        unawaited(_refresh());
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _refreshTimer.cancel();
+    super.dispose();
   }
 
   @override
@@ -34,6 +53,22 @@ class _MatchesTabState extends State<MatchesTab> {
     setState(() {
       _result = result;
     });
+  }
+
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    _refreshing = true;
+    final previous = _result;
+    try {
+      final result = await widget.api.call('GET', '/chats');
+      if (mounted && identical(previous, _result)) {
+        setState(() => _result = Future.value(result));
+      }
+    } catch (_) {
+      // Keep the last list while the connection recovers.
+    } finally {
+      _refreshing = false;
+    }
   }
 
   @override
