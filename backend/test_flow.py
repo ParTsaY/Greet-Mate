@@ -2,7 +2,9 @@ import io
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -22,7 +24,7 @@ class FlowTest(unittest.TestCase):
     def api(self, method, path, **kwargs):
         return self.client.request(method, f"/api/v1{path}", **kwargs)
 
-    def account(self, name, city="Петрозаводск", goal="COMMUNICATION"):
+    def account(self, name, city="Петрозаводск", goal="COMMUNICATION", *, interests=None):
         registered = self.api("POST", "/auth/register", json={
             "email": f"{name}@example.org", "password": "testing 12345",
             "birth_date": "2002-12-10", "consent": True, "rules_accepted": True,
@@ -32,7 +34,7 @@ class FlowTest(unittest.TestCase):
         draft = self.api("GET", "/users/me", headers=auth)
         profile = {
             "name": name, "city": city, "goal": goal, "bio": "Очень люблю пить кофе и читать книги.",
-            "interests": ["Кино", "Книги", "Кофе"], "avatar": "mint",
+            "interests": interests if interests is not None else ["Кино", "Книги", "Кофе"], "avatar": "mint",
         }
         self.assertEqual(self.api("PATCH", "/users/me", headers=auth, json=profile).status_code, 428)
         saved = self.api("PATCH", "/users/me", headers={**auth, "If-Match": draft.headers["ETag"]}, json=profile)
@@ -72,6 +74,10 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(len(self.api("GET", "/chats", headers=a).json()["items"]), 1)
         path = f"/chats/{chat}/messages"
         self.assertEqual(self.api("GET", path, headers=stranger).status_code, 404)
+        suggestions = self.api("GET", f"/chats/{chat}/suggestions", headers=a)
+        self.assertEqual(suggestions.status_code, 200, suggestions.text)
+        self.assertEqual(len(suggestions.json()["items"]), 3)
+        self.assertEqual(self.api("GET", path, headers=a).json()["items"], [])
         payload = {"text": "Привет!\nКак дела?", "client_message_id": str(uuid4())}
         self.assertEqual(self.api("POST", path, headers=a, json=payload).status_code, 201)
         self.assertEqual(self.api("POST", path, headers=a, json=payload).status_code, 200)
@@ -127,6 +133,196 @@ class FlowTest(unittest.TestCase):
             "text": "привет", "client_message_id": str(uuid4()),
         }).status_code, 409)
 
+
+    def test_recommendations_rank_by_overlap_and_filter_by_city_and_goal(self):
+        _, auth = self.account("Артём", interests=["Кино", "Настолки", "Походы"])
+        one, _ = self.account("Миша", interests=["Кино", "Дизайн", "Музыка"])
+        two, _ = self.account("Лера", interests=["Кино", "Походы", "Музыка"])
+        first, _ = self.account("Аня", interests=["Кино", "Настолки", "Походы", "Кофе"])
+        self.account("Борис", city="Сортавала", interests=["Кино", "Настолки", "Походы"])
+        self.account("Денис", goal="ROMANTIC", interests=["Кино", "Настолки", "Походы"])
+
+        for mode in ("NORMAL", "BLIND"):
+            with self.subTest(mode=mode):
+                result = self.api("GET", f"/recommendations?mode={mode}", headers=auth)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual([item["id"] for item in result.json()["items"]], [first, two, one])
+
+    def test_match_requires_mutual_likes_in_same_mode(self):
+        first, a = self.account("Artem")
+        second, b = self.account("Anna")
+
+        for auth, target, mode in ((a, second, "NORMAL"), (b, first, "BLIND")):
+            result = self.reaction(auth, target, mode)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertFalse(result.json()["is_match"])
+            self.assertIsNone(result.json()["chat_id"])
+            self.assertEqual(self.api("GET", "/chats", headers=auth).json()["items"], [])
+
+        result = self.reaction(a, second, "BLIND")
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertTrue(result.json()["is_match"])
+        chat = result.json()["chat_id"]
+        for auth in (a, b):
+            self.assertEqual([item["id"] for item in self.api("GET", "/chats", headers=auth).json()["items"]],
+                             [chat])
+
+        path = f"/chats/{chat}/messages"
+        for auth, message in ((a, "Привет! Тоже любишь настолки?"), (b, "Да, играю на выходных.")):
+            result = self.api("POST", path, headers=auth, json={
+                "text": message, "client_message_id": str(uuid4()),
+            })
+            self.assertEqual(result.status_code, 201, result.text)
+        history = self.api("GET", path, headers=a).json()["items"]
+        self.assertEqual([item["text"] for item in history],
+                         ["Привет! Тоже любишь настолки?", "Да, играю на выходных."])
+
+    def test_registration_age_boundaries(self):
+        with patch.object(domain, "today", return_value=date(2026, 12, 11)):
+            cases = (
+                ("2008-12-12", 422),
+                ("2008-12-11", 201),
+                ("1927-12-11", 201),
+                ("1926-12-11", 422),
+            )
+            for birth_date, expected in cases:
+                with self.subTest(birth_date=birth_date):
+                    result = self.api("POST", "/auth/register", json={
+                        "email": f"birthday-{birth_date}@example.org", "password": "testing 12345",
+                        "birth_date": birth_date, "consent": True, "rules_accepted": True,
+                    })
+                    self.assertEqual(result.status_code, expected, result.text)
+
+    def test_blind_photo_stays_private_after_rejection_and_chat_closure(self):
+        first, a = self.account("Artem")
+        second, b = self.account("Anna")
+        photo = self.photo(b)
+        self.assertEqual(self.reaction(a, second).status_code, 200)
+        result = self.reaction(b, first)
+        self.assertEqual(result.status_code, 200, result.text)
+        chat = result.json()["chat_id"]
+        url = f"/media/photos/{photo}?mode=BLIND&chat_id={chat}"
+        path = f"/chats/{chat}/photo-requests"
+        payload = {"owner_user_id": second}
+
+        self.assertEqual(self.api("GET", url, headers=a).status_code, 404)
+        request = self.api("POST", path, headers=a, json=payload)
+        self.assertEqual(request.status_code, 201, request.text)
+        decision = f"/photo-requests/{request.json()['id']}"
+        self.assertEqual(self.api("PATCH", decision, headers=b, json={"status": "REJECTED"}).status_code, 200)
+        self.assertEqual(self.api("GET", url, headers=a).status_code, 404)
+        retry = self.api("POST", path, headers=a, json=payload)
+        self.assertEqual(retry.status_code, 409)
+        self.assertEqual(retry.json()["detail"]["code"], "PHOTO_COOLDOWN")
+
+        after_cooldown = domain.now() + domain.DAY
+        with patch.object(domain, "now", return_value=after_cooldown):
+            refreshed = []
+            for name in ("Artem", "Anna"):
+                login = self.api("POST", "/auth/login", json={
+                    "email": f"{name}@example.org", "password": "testing 12345",
+                })
+                self.assertEqual(login.status_code, 200, login.text)
+                refreshed.append({"Authorization": "Bearer " + login.json()["access_token"]})
+            a, b = refreshed
+            request = self.api("POST", path, headers=a, json=payload)
+            self.assertEqual(request.status_code, 201, request.text)
+            decision = f"/photo-requests/{request.json()['id']}"
+            self.assertEqual(self.api("PATCH", decision, headers=b, json={"status": "APPROVED"}).status_code, 200)
+            self.assertEqual(self.api("GET", url, headers=a).status_code, 200)
+            self.assertEqual(self.api("DELETE", f"/matches/{chat}", headers=a).status_code, 204)
+            self.assertEqual(self.api("GET", url, headers=a).status_code, 404)
+
+
+
+    def test_account_login_logout_and_duplicate_email(self):
+        account_id, registration_auth = self.account("Artem")
+        credentials = {"email": " ARTEM@EXAMPLE.ORG ", "password": "testing 12345"}
+
+        duplicate = self.api("POST", "/auth/register", json={
+            **credentials, "birth_date": "2002-12-10", "consent": True, "rules_accepted": True,
+        })
+        self.assertEqual(duplicate.status_code, 409, duplicate.text)
+        wrong_password = self.api("POST", "/auth/login", json={**credentials, "password": "wrong password"})
+        self.assertEqual(wrong_password.status_code, 401, wrong_password.text)
+
+        login = self.api("POST", "/auth/login", json=credentials)
+        self.assertEqual(login.status_code, 200, login.text)
+        auth = {"Authorization": "Bearer " + login.json()["access_token"]}
+        self.assertEqual(self.api("GET", "/users/me", headers=auth).json()["id"], account_id)
+        self.assertEqual(self.api("POST", "/auth/logout", headers=auth).status_code, 204)
+        self.assertEqual(self.api("GET", "/users/me", headers=auth).status_code, 401)
+        self.assertEqual(self.api("GET", "/users/me", headers=registration_auth).status_code, 200)
+
+    def test_draft_profile_is_excluded_until_published(self):
+        _, auth = self.account("Artem")
+        registration = self.api("POST", "/auth/register", json={
+            "email": "anna@example.org", "password": "testing 12345",
+            "birth_date": "2002-12-10", "consent": True, "rules_accepted": True,
+        })
+        self.assertEqual(registration.status_code, 201, registration.text)
+        anna = {"Authorization": "Bearer " + registration.json()["access_token"]}
+        draft = self.api("GET", "/users/me", headers=anna)
+        self.assertEqual(draft.json()["status"], "ONBOARDING")
+        self.assertEqual(draft.json()["completion"], 40)
+        self.assertCountEqual(draft.json()["completion_tasks"], ["name", "city", "bio", "interests"])
+        self.assertEqual(self.api("GET", "/recommendations", headers=anna).status_code, 403)
+        self.assertEqual(self.api("GET", "/recommendations", headers=auth).json()["items"], [])
+
+        profile = self.api("PATCH", "/users/me", headers={**anna, "If-Match": draft.headers["ETag"]}, json={
+            "name": "Аня", "city": "Петрозаводск", "goal": "COMMUNICATION",
+            "bio": "Люблю кино и долгие прогулки по городу.",
+            "interests": ["Кино", "Книги", "Кофе"], "avatar": "peach",
+        })
+        self.assertEqual(profile.status_code, 200, profile.text)
+        self.assertEqual(profile.json()["status"], "ACTIVE")
+        self.assertEqual(profile.json()["completion"], 90)
+        self.assertEqual(profile.json()["completion_tasks"], [])
+        cards = self.api("GET", "/recommendations", headers=auth).json()["items"]
+        self.assertEqual([card["id"] for card in cards], [profile.json()["id"]])
+        self.assertEqual(cards[0]["avatar"], "peach")
+        self.assertIsNone(cards[0]["photo_id"])
+
+    def test_pass_is_mode_specific_and_block_hides_candidate(self):
+        _, auth = self.account("Artem")
+        candidate, other = self.account("Anna")
+
+        age = self.api("GET", "/users/me", headers=other).json()["age"]
+        narrow = self.api("GET", f"/recommendations?min_age={age + 1}", headers=auth)
+        self.assertEqual(narrow.status_code, 200, narrow.text)
+        self.assertEqual(narrow.json()["items"], [])
+        self.assertEqual(self.api("GET", "/recommendations?min_age=30&max_age=20", headers=auth).status_code, 422)
+        self.assertEqual(self.reaction(auth, candidate, "NORMAL", "PASS").status_code, 200)
+        self.assertEqual(self.api("GET", "/recommendations?mode=NORMAL", headers=auth).json()["items"], [])
+        blind = self.api("GET", "/recommendations?mode=BLIND&tag=Кино", headers=auth)
+        self.assertEqual(blind.status_code, 200, blind.text)
+        self.assertEqual([item["id"] for item in blind.json()["items"]], [candidate])
+        self.assertEqual(self.api("PUT", f"/users/{candidate}/block", headers=auth).status_code, 204)
+        self.assertEqual(self.api("GET", "/recommendations?mode=BLIND", headers=auth).json()["items"], [])
+        self.assertEqual(self.reaction(auth, candidate, "BLIND").status_code, 404)
+
+    def test_delete_photo_restores_avatar_and_revokes_grant(self):
+        first, a = self.account("Artem")
+        second, b = self.account("Anna")
+        photo = self.photo(b)
+        self.assertEqual(self.reaction(a, second).status_code, 200)
+        matched = self.reaction(b, first)
+        self.assertEqual(matched.status_code, 200, matched.text)
+        chat = matched.json()["chat_id"]
+        request = self.api("POST", f"/chats/{chat}/photo-requests", headers=a, json={"owner_user_id": second})
+        self.assertEqual(request.status_code, 201, request.text)
+        decision = f"/photo-requests/{request.json()['id']}"
+        self.assertEqual(self.api("PATCH", decision, headers=b, json={"status": "APPROVED"}).status_code, 200)
+        media = f"/media/photos/{photo}?mode=BLIND&chat_id={chat}"
+        self.assertEqual(self.api("GET", media, headers=a).status_code, 200)
+        self.assertEqual(self.api("DELETE", "/users/me/photos", headers=b).status_code, 204)
+        self.assertEqual(self.api("GET", media, headers=a).status_code, 404)
+        profile = self.api("GET", "/users/me", headers=b).json()
+        self.assertIsNone(profile["photo_id"])
+        self.assertEqual(profile["avatar"], "mint")
+        self.assertEqual(profile["status"], "ACTIVE")
+
+
     def test_demo_isolated_and_adult_registration(self):
         result = self.api("POST", "/auth/register", json={
             "email": "young@example.org", "password": "testing 12345",
@@ -147,6 +343,9 @@ class FlowTest(unittest.TestCase):
         self.assertFalse(self.api("GET", path, headers=a).json()["items"])
         self.api("POST", path, headers=a, json={"text": "привет", "client_message_id": str(uuid4())})
         self.assertEqual(len(self.api("GET", path, headers=a).json()["items"]), 2)
+        another = self.api("POST", path, headers=a, json={"text": "Расскажи о себе", "client_message_id": str(uuid4())})
+        self.assertEqual(another.status_code, 201, another.text)
+        self.assertEqual(len(self.api("GET", path, headers=a).json()["items"]), 3)
 
 
 if __name__ == "__main__":

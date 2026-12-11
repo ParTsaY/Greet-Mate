@@ -222,7 +222,11 @@ class _HomeState extends State<_Home> {
                     onProfile: () => _select(2),
                     onMatch: (_) => setState(() => _chatRevision++),
                   ),
-                  MatchesTab(api: widget.api, revision: _chatRevision),
+                  MatchesTab(
+                    api: widget.api,
+                    revision: _chatRevision,
+                    active: _index == 1,
+                  ),
                   ProfileTab(
                     api: widget.api,
                     profile: widget.profile,

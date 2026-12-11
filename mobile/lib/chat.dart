@@ -6,9 +6,15 @@ import 'api.dart';
 import 'design.dart';
 
 class MatchesTab extends StatefulWidget {
-  const MatchesTab({super.key, required this.api, required this.revision});
+  const MatchesTab({
+    super.key,
+    required this.api,
+    required this.revision,
+    required this.active,
+  });
   final Api api;
   final int revision;
+  final bool active;
 
   @override
   State<MatchesTab> createState() => _MatchesTabState();
@@ -16,11 +22,24 @@ class MatchesTab extends StatefulWidget {
 
 class _MatchesTabState extends State<MatchesTab> {
   late Future<Json> _result;
+  late final Timer _refreshTimer;
+  bool _refreshing = false;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _refreshTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (widget.active && ModalRoute.isCurrentOf(context) == true) {
+        unawaited(_refresh());
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _refreshTimer.cancel();
+    super.dispose();
   }
 
   @override
@@ -34,6 +53,22 @@ class _MatchesTabState extends State<MatchesTab> {
     setState(() {
       _result = result;
     });
+  }
+
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    _refreshing = true;
+    final previous = _result;
+    try {
+      final result = await widget.api.call('GET', '/chats');
+      if (mounted && identical(previous, _result)) {
+        setState(() => _result = Future.value(result));
+      }
+    } catch (_) {
+      // Keep the last list while the connection recovers.
+    } finally {
+      _refreshing = false;
+    }
   }
 
   @override
@@ -454,6 +489,29 @@ class _ChatPageState extends State<ChatPage> {
                                 textAlign: TextAlign.center,
                               ),
                             ),
+                          if (!_closed && _messages.isEmpty)
+                            for (final suggestion in _suggestions)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: OutlinedButton(
+                                  onPressed: _sending
+                                      ? null
+                                      : () => _useSuggestion(suggestion),
+                                  style: OutlinedButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 8,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.auto_awesome, size: 15),
+                                      const SizedBox(width: 8),
+                                      Expanded(child: Text(suggestion)),
+                                    ],
+                                  ),
+                                ),
+                              ),
                           for (final message in _messages)
                             _bubble(context, message),
                         ],
@@ -532,34 +590,19 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
+  void _useSuggestion(String suggestion) {
+    _text.value = TextEditingValue(
+      text: suggestion,
+      selection: TextSelection.collapsed(offset: suggestion.length),
+    );
+    _focus.requestFocus();
+  }
+
   Widget _composer(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (_messages.isEmpty && _suggestions.isNotEmpty)
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Wrap(
-              spacing: 6,
-              children: [
-                for (final suggestion in _suggestions)
-                  ActionChip(
-                    avatar: const Icon(Icons.auto_awesome, size: 15),
-                    label: Text(suggestion),
-                    onPressed: _sending
-                        ? null
-                        : () {
-                            _text.text = suggestion;
-                            _text.selection = TextSelection.collapsed(
-                              offset: suggestion.length,
-                            );
-                            _focus.requestFocus();
-                          },
-                  ),
-              ],
-            ),
-          ),
         if (_sendError != null)
           Text(_sendError!, style: TextStyle(color: colors.error)),
         Padding(
