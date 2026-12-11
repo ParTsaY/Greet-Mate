@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild orbit.js --bundle --minify --legal-comments=inline --outfile=../web/orbit-motion.js"
+    "build": "esbuild orbit.js --bundle --format=esm --minify --legal-comments=inline --outfile=../web/orbit-motion.js"
   },
   "dependencies": {
     "animejs": "4.2.2",

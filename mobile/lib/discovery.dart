@@ -34,7 +34,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
   bool _reacting = false;
   Object? _error;
   int _requestNumber = 0;
-  double _drag = 0;
+  final _drag = ValueNotifier<double>(0);
   int _exitDirection = 0;
 
   bool get _blind => _mode == 'BLIND';
@@ -45,6 +45,12 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _drag.dispose();
+    super.dispose();
   }
 
   @override
@@ -59,7 +65,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
     setState(() {
       _loading = true;
       _error = null;
-      _drag = 0;
+      _drag.value = 0;
     });
     try {
       final data = await widget.api.call(
@@ -106,7 +112,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
     setState(() {
       _reacting = true;
       _exitDirection = action == 'LIKE' ? 1 : -1;
-      _drag = 0;
+      _drag.value = 0;
     });
     try {
       final response = await widget.api.call(
@@ -325,7 +331,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
         children: [
           Expanded(
             child: ListView(
-              padding: const EdgeInsets.only(top: 22, bottom: 12),
+              padding: EdgeInsets.only(top: wide ? 22 : 14, bottom: 10),
               children: [
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
@@ -359,7 +365,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                       ),
                   ],
                 ),
-                const SizedBox(height: 16),
+                SizedBox(height: wide ? 16 : 12),
                 if (_active) ...[
                   Align(
                     alignment: Alignment.centerLeft,
@@ -384,6 +390,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                   const SizedBox(height: 15),
                 ],
                 AnimatedSwitcher(
+                  key: ValueKey(_mode),
                   duration: MediaQuery.disableAnimationsOf(context)
                       ? Duration.zero
                       : const Duration(milliseconds: 240),
@@ -396,13 +403,23 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                           top: 0,
                           left: 0,
                           right: 0,
-                          child: IgnorePointer(child: child),
+                          child: ExcludeSemantics(
+                            child: IgnorePointer(child: child),
+                          ),
                         ),
                       ?current,
                     ],
                   ),
-                  transitionBuilder: (child, animation) =>
-                      FadeTransition(opacity: animation, child: child),
+                  transitionBuilder: (child, animation) => FadeTransition(
+                    opacity: animation,
+                    child: SlideTransition(
+                      position: Tween(
+                        begin: const Offset(0, .024),
+                        end: Offset.zero,
+                      ).animate(animation),
+                      child: child,
+                    ),
+                  ),
                   child: KeyedSubtree(
                     key: ValueKey((
                       _mode,
@@ -495,78 +512,91 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
         child: GestureDetector(
           onHorizontalDragUpdate: _reacting
               ? null
-              : (event) => setState(() => _drag += event.delta.dx),
-          onHorizontalDragCancel: () => setState(() => _drag = 0),
+              : (event) => _drag.value += event.delta.dx,
+          onHorizontalDragCancel: () => _drag.value = 0,
           onHorizontalDragEnd: _reacting
               ? null
               : (_) {
-                  final value = _drag;
-                  setState(() => _drag = 0);
+                  final value = _drag.value;
+                  _drag.value = 0;
                   if (value.abs() >= 74) _react(value > 0 ? 'LIKE' : 'PASS');
                 },
-          child: Transform.translate(
-            offset: disableMotion
-                ? Offset.zero
-                : Offset((_drag * .6).clamp(-100.0, 100.0), 0),
-            child: Transform.rotate(
-              angle: disableMotion ? 0 : (_drag / 1000).clamp(-.20, .20),
-              child: Panel(
-                padding: EdgeInsets.all(wide ? 12 : 7),
-                child: Builder(
-                  builder: (context) {
-                    final portrait = ClipRRect(
-                      borderRadius: BorderRadius.circular(22),
-                      child: SizedBox(
-                        width: wide ? 350 : double.infinity,
-                        height: wide
-                            ? 438
-                            : (MediaQuery.sizeOf(context).height * .45).clamp(
-                                268.0,
-                                432.0,
-                              ),
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            Portrait(
-                              key: ValueKey('${person['id']}:$_mode'),
-                              api: widget.api,
-                              person: person,
-                              blind: _blind,
+          child: ValueListenableBuilder<double>(
+            valueListenable: _drag,
+            builder: (context, drag, child) => Transform.translate(
+              offset: disableMotion
+                  ? Offset.zero
+                  : Offset((drag * .6).clamp(-100.0, 100.0), 0),
+              child: Transform.rotate(
+                angle: disableMotion ? 0 : (drag / 1000).clamp(-.20, .20),
+                child: child,
+              ),
+            ),
+            child: Panel(
+              padding: EdgeInsets.all(wide ? 12 : 7),
+              child: Builder(
+                builder: (context) {
+                  final portrait = ClipRRect(
+                    borderRadius: BorderRadius.circular(22),
+                    child: SizedBox(
+                      width: wide ? 350 : double.infinity,
+                      height: wide
+                          ? 438
+                          : (MediaQuery.sizeOf(context).height * .43).clamp(
+                              235.0,
+                              410.0,
                             ),
-                            const DecoratedBox(
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  colors: [
-                                    Color(0x3014091f),
-                                    Colors.transparent,
-                                    Color(0xeb170c24),
-                                  ],
-                                  stops: [0, .45, 1],
-                                ),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          Portrait(
+                            key: ValueKey('${person['id']}:$_mode'),
+                            api: widget.api,
+                            person: person,
+                            blind: _blind,
+                          ),
+                          const DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  Color(0x3014091f),
+                                  Colors.transparent,
+                                  Color(0xeb170c24),
+                                ],
+                                stops: [0, .45, 1],
                               ),
                             ),
-                            if (!wide)
-                              Positioned(
-                                left: 16,
-                                bottom: 17,
-                                right: 66,
-                                child: Text(
-                                  '${person['name']}, ${person['age']}',
-                                  style: Theme.of(context).textTheme.titleLarge
-                                      ?.copyWith(
-                                        color: Colors.white,
-                                        fontSize: 30,
-                                        letterSpacing: -1,
-                                      ),
-                                ),
+                          ),
+                          if (!wide)
+                            Positioned(
+                              left: 16,
+                              bottom: 17,
+                              right: 66,
+                              child: Text(
+                                '${person['name']}, ${person['age']}',
+                                style: Theme.of(context).textTheme.titleLarge
+                                    ?.copyWith(
+                                      color: Colors.white,
+                                      fontSize: 30,
+                                      letterSpacing: -1,
+                                    ),
                               ),
-                            if (_drag.abs() > 19 || _exitDirection != 0)
-                              Positioned(
-                                top: 52,
-                                left: 15,
-                                child: DecoratedBox(
+                            ),
+                          Positioned(
+                            top: 52,
+                            left: 15,
+                            child: ValueListenableBuilder<double>(
+                              valueListenable: _drag,
+                              builder: (context, drag, _) {
+                                if (drag.abs() <= 19 && _exitDirection == 0) {
+                                  return const SizedBox.shrink();
+                                }
+                                final positive = _exitDirection == 0
+                                    ? drag > 0
+                                    : _exitDirection > 0;
+                                return DecoratedBox(
                                   decoration: BoxDecoration(
                                     color: const Color(0xff29163c),
                                     border: Border.all(
@@ -580,90 +610,90 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                                       vertical: 7,
                                     ),
                                     child: Text(
-                                      (_exitDirection == 0
-                                              ? _drag > 0
-                                              : _exitDirection > 0)
-                                          ? 'Лайк'
-                                          : 'Дальше',
+                                      positive ? 'Лайк' : 'Дальше',
                                       style: const TextStyle(
                                         color: Color(0xffe8cbff),
                                         fontWeight: FontWeight.w800,
                                       ),
                                     ),
                                   ),
-                                ),
-                              ),
-                            Positioned(
-                              left: 12,
-                              top: 12,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: const Color(0xc226143d),
-                                  borderRadius: BorderRadius.circular(20),
-                                ),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 5,
-                                  ),
-                                  child: Text(
-                                    _blind
-                                        ? 'Фото скрыто'
-                                        : (widget.profile['demo'] == true
-                                              ? 'Демо-анкета'
-                                              : person['city'] as String),
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w700,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ),
-                              ),
+                                );
+                              },
                             ),
-                            Positioned(
-                              right: 12,
-                              bottom: 12,
-                              child: IconButton.filledTonal(
-                                tooltip: 'Открыть анкету',
-                                onPressed: _reacting
-                                    ? null
-                                    : () => _details(person),
-                                icon: const Icon(Icons.north_east_rounded),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                    final info = Padding(
-                      padding: EdgeInsets.all(wide ? 26 : 11),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          PersonInfo(
-                            person: person,
-                            goals: widget.catalogue['goals'] as Json,
-                            showTitle: wide,
                           ),
-                          if (wide) ...[
-                            const SizedBox(height: 20),
-                            _reactionButtons(),
-                          ],
+                          Positioned(
+                            left: 12,
+                            top: 12,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: const Color(0xc226143d),
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                child: Text(
+                                  _blind
+                                      ? 'Фото скрыто'
+                                      : (widget.profile['demo'] == true
+                                            ? 'Демо-анкета'
+                                            : person['city'] as String),
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            right: 12,
+                            bottom: 12,
+                            child: IconButton.filledTonal(
+                              tooltip: 'Открыть анкету',
+                              onPressed: _reacting
+                                  ? null
+                                  : () => _details(person),
+                              icon: const Icon(
+                                Icons.open_in_full_rounded,
+                                size: 18,
+                              ),
+                            ),
+                          ),
                         ],
                       ),
-                    );
-                    return wide
-                        ? Row(
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              portrait,
-                              Expanded(child: info),
-                            ],
-                          )
-                        : Column(children: [portrait, info]);
-                  },
-                ),
+                    ),
+                  );
+                  final info = Padding(
+                    padding: EdgeInsets.all(wide ? 26 : 11),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        PersonInfo(
+                          person: person,
+                          goals: widget.catalogue['goals'] as Json,
+                          showTitle: wide,
+                        ),
+                        if (wide) ...[
+                          const SizedBox(height: 20),
+                          _reactionButtons(),
+                        ],
+                      ],
+                    ),
+                  );
+                  return wide
+                      ? Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            portrait,
+                            Expanded(child: info),
+                          ],
+                        )
+                      : Column(children: [portrait, info]);
+                },
               ),
             ),
           ),
@@ -678,7 +708,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
         child: OutlinedButton.icon(
           onPressed: _reacting ? null : () => _react('PASS'),
           style: OutlinedButton.styleFrom(
-            minimumSize: const Size(0, 48),
+            minimumSize: const Size(0, 50),
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
           ),
           icon: const Icon(Icons.close_rounded),
@@ -690,6 +720,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
         child: FilledButton.icon(
           onPressed: _reacting ? null : () => _react('LIKE'),
           style: FilledButton.styleFrom(
+            minimumSize: const Size(0, 50),
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
           ),
           icon: const Icon(Icons.favorite_rounded, size: 18),

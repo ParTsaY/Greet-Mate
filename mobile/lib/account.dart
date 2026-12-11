@@ -216,28 +216,65 @@ class _WelcomePageState extends State<WelcomePage> {
                       ),
                     ),
                   );
-                  final intro = Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  final intro = Stack(
+                    clipBehavior: Clip.hardEdge,
                     children: [
-                      Text(
-                        'На одной\nволне.',
-                        style: theme.textTheme.displaySmall,
+                      Positioned(
+                        top: wide ? -12 : -16,
+                        right: wide ? -94 : -59,
+                        child: SignalDial(
+                          color: colors.primary.withValues(
+                            alpha: wide ? .64 : .74,
+                          ),
+                          size: wide ? 258 : 187,
+                        ),
                       ),
-                      const SizedBox(height: 14),
-                      Text(
-                        'Знакомьтесь с людьми из своего города, с которыми есть о чём поговорить.',
-                        style: theme.textTheme.bodyLarge,
-                      ),
-                      const SizedBox(height: 22),
-                      FilledButton.icon(
-                        onPressed: _busy ? null : () => _submit(demo: true),
-                        icon: const Icon(Icons.auto_awesome_rounded, size: 20),
-                        label: const Text('Попробовать демо'),
-                      ),
-                      const SizedBox(height: 9),
-                      Text(
-                        'Без регистрации · вымышленные анкеты',
-                        style: theme.textTheme.bodySmall,
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          EntranceBeat(
+                            index: 0,
+                            child: Text(
+                              'На одной\nволне.',
+                              style: theme.textTheme.displaySmall?.copyWith(
+                                fontSize: wide ? 51 : 37,
+                                height: 1.07,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 17),
+                          EntranceBeat(
+                            index: 1,
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth: wide ? 345 : 240,
+                              ),
+                              child: Text(
+                                'Знакомьтесь с людьми из своего города, с которыми есть о чём поговорить.',
+                                style: theme.textTheme.bodyLarge,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 19),
+                          EntranceBeat(
+                            index: 2,
+                            child: FilledButton.icon(
+                              onPressed: _busy
+                                  ? null
+                                  : () => _submit(demo: true),
+                              icon: const Icon(
+                                Icons.auto_awesome_rounded,
+                                size: 20,
+                              ),
+                              label: const Text('Попробовать демо'),
+                            ),
+                          ),
+                          const SizedBox(height: 9),
+                          Text(
+                            'Без регистрации · вымышленные анкеты',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
                       ),
                     ],
                   );

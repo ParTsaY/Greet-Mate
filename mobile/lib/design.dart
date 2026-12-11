@@ -297,7 +297,7 @@ class _PortraitState extends State<Portrait> {
   }
 
   void _load() {
-    _image = _photoId == null
+    _image = _photoId == null || (widget.blind && widget.chatId == null)
         ? null
         : widget.api.photo(
             _photoId!,
@@ -323,15 +323,17 @@ class _PortraitState extends State<Portrait> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (!widget.compact)
+          if (!widget.compact && !hidden)
             const OrbitArt(color: Color(0xffe6c6ff), background: true),
           Center(
             child: hidden
-                ? Icon(
-                    Icons.blur_on_rounded,
-                    color: const Color(0xffe9dfff),
-                    size: widget.compact ? 24 : 88,
-                  )
+                ? (widget.compact
+                      ? const Icon(
+                          Icons.blur_on_rounded,
+                          color: Color(0xffe9dfff),
+                          size: 23,
+                        )
+                      : const SignalDial(color: Color(0xffdfbcff), size: 207))
                 : Text(
                     _initial(widget.person['name'] as String? ?? ''),
                     style: TextStyle(

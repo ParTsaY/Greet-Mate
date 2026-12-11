@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' show PointMode;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -92,6 +93,156 @@ class _OrbitPainter extends CustomPainter {
       old.color != color ||
       old.progress != progress ||
       old.background != background;
+}
+
+/// A single canvas layer for the dial and its staggered pulse.
+class SignalDial extends StatefulWidget {
+  const SignalDial({super.key, required this.color, this.size = 176});
+
+  final Color color;
+  final double size;
+
+  @override
+  State<SignalDial> createState() => _SignalDialState();
+}
+
+class _SignalDialState extends State<SignalDial>
+    with SingleTickerProviderStateMixin {
+  late final _pulse = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 860),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _pulse.value = 1;
+    } else if (_pulse.isDismissed) {
+      _pulse.forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: RepaintBoundary(
+      child: CustomPaint(
+        size: Size.square(widget.size),
+        painter: _SignalPainter(widget.color, _pulse),
+      ),
+    ),
+  );
+}
+
+class _SignalPainter extends CustomPainter {
+  _SignalPainter(this.color, this.pulse) : super(repaint: pulse);
+
+  final Color color;
+  final Animation<double> pulse;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+    final radius = size.shortestSide * .42;
+    final ring = Rect.fromCircle(center: center, radius: radius);
+    final progress = Curves.easeOutCubic.transform(pulse.value);
+    final paint = Paint();
+
+    paint.shader = RadialGradient(
+      colors: [color.withValues(alpha: .23), color.withValues(alpha: 0)],
+    ).createShader(ring.inflate(radius * .15));
+    canvas.drawCircle(center, radius * 1.15, paint);
+    paint.shader = null;
+
+    // Draw the marks as two point batches, independent of Flutter layout.
+    final idle = <Offset>[];
+    final bright = <Offset>[];
+    for (var row = -5; row <= 5; row++) {
+      for (var column = -5; column <= 5; column++) {
+        final distance = math.sqrt(row * row + column * column);
+        if (distance > 5.3) continue;
+        final point = center + Offset(column * radius / 7, row * radius / 7);
+        final arm =
+            row.abs() + column.abs() <= 4 &&
+            (row.abs() <= 1 || column.abs() <= 1);
+        final lit = distance / 6 <= progress && arm;
+        (lit ? bright : idle).add(point);
+      }
+    }
+    paint.strokeCap = StrokeCap.round;
+    paint.strokeWidth = 2;
+    paint.color = color.withValues(alpha: .26);
+    canvas.drawPoints(PointMode.points, idle, paint);
+    paint.strokeWidth = 3.2;
+    paint.color = color.withValues(alpha: .9);
+    canvas.drawPoints(PointMode.points, bright, paint);
+
+    paint
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1
+      ..color = color.withValues(alpha: .22);
+    canvas.drawCircle(center, radius * .9, paint);
+    canvas.drawCircle(center, radius * 1.10, paint);
+    for (var index = 0; index < 36; index++) {
+      final angle = index * math.pi / 18;
+      final direction = Offset(math.cos(angle), math.sin(angle));
+      final span = index % 3 == 0 ? .065 : .032;
+      canvas.drawLine(
+        center + direction * radius,
+        center + direction * radius * (1 - span),
+        paint,
+      );
+    }
+    paint.strokeWidth = 2.4;
+    for (var index = 0; index < 5; index++) {
+      final start = -math.pi / 2 + index * math.pi * 2 / 5;
+      paint.color = color.withValues(alpha: .46 + .12 * (index % 3));
+      canvas.drawArc(
+        ring,
+        start,
+        (math.pi * 2 / 5 - .13) * progress,
+        false,
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_SignalPainter old) =>
+      old.color != color || old.pulse != pulse;
+}
+
+/// Consecutive entrance beats share a short duration and honor reduced motion.
+class EntranceBeat extends StatelessWidget {
+  const EntranceBeat({super.key, required this.child, required this.index});
+
+  final Widget child;
+  final int index;
+
+  @override
+  Widget build(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context)) return child;
+    final start = index * .12;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 480),
+      curve: Interval(start, start + .58, curve: Curves.easeOutCubic),
+      child: child,
+      builder: (context, progress, child) => Opacity(
+        opacity: .36 + .64 * progress,
+        child: Transform.translate(
+          offset: Offset(0, 9 * (1 - progress)),
+          child: child,
+        ),
+      ),
+    );
+  }
 }
 
 class OrbitBackdrop extends StatelessWidget {

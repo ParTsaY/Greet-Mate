@@ -1,4 +1,4 @@
-import { animate as anime } from 'animejs';
+import { animate as anime, stagger } from 'animejs';
 import { animate as motion } from 'framer-motion/dom';
 
 const palette = ['#e7c8ff', '#bd8bff', '#f3a5dc'];
@@ -12,13 +12,14 @@ function element(parent, css) {
 
 // The Flutter canvas owns the dialog, text and controls. This layer only
 // paints a short celebration over the space reserved for the orbit artwork.
-globalThis.greetMateOrbitBurst = (left, top, width, height) => {
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return null;
+export function playOrbit(left, top, width, height) {
+  if (width <= 0 || height <= 0 || matchMedia('(prefers-reduced-motion: reduce)').matches) return null;
   const root = element(document.body, [
     'position:fixed;display:block;z-index:999;pointer-events:none;overflow:hidden',
     `left:${left}px;top:${top}px;width:${width}px;height:${height}px`,
   ].join(';'));
   root.setAttribute('aria-hidden', 'true');
+  root.setAttribute('data-orbit-burst', '');
 
   const tracks = [-23, 18, -43].map((angle, index) => {
     const track = element(root, `position:absolute;inset:30% 11%;transform:rotate(${angle}deg)`);
@@ -30,7 +31,7 @@ globalThis.greetMateOrbitBurst = (left, top, width, height) => {
       duration: 0.82, delay: index * 0.065, ease: [0.16, 1, 0.3, 1],
     });
   });
-  const sparks = Array.from({ length: 14 }, (_, index) => {
+  const sparks = Array.from({ length: width < 360 ? 10 : 14 }, (_, index) => {
     const color = palette[index % palette.length];
     return element(root, [
       'position:absolute;left:50%;top:51%;border-radius:50%;opacity:0',
@@ -45,16 +46,18 @@ globalThis.greetMateOrbitBurst = (left, top, width, height) => {
     opacity: [0, 1, 0],
     scale: [0.6, 1.4, 0.2],
     duration: 680,
-    delay: (_, index) => index % 5 * 29,
+    delay: stagger(21, { from: 'center' }),
     ease: 'outCubic',
   });
 
   function stop() {
     clearTimeout(cleanup);
+    window.removeEventListener('resize', stop);
     tracks.forEach(track => track.stop());
     particles.cancel();
     root.remove();
   }
   const cleanup = setTimeout(stop, 1040);
+  window.addEventListener('resize', stop, { once: true });
   return stop;
-};
+}

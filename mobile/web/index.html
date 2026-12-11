@@ -14,7 +14,24 @@
   <style>body { margin: 0; background: #140c1f; }</style>
 </head>
 <body>
-  <script src="orbit-motion.js"></script>
+  <script>
+    let orbitModule;
+    window.greetMateOrbitBurst = (...bounds) => {
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches) return null;
+      let active = true;
+      let stop;
+      orbitModule ??= import('./orbit-motion.js').catch(() => {
+        orbitModule = undefined;
+      });
+      orbitModule.then(module => {
+        if (active && module) stop = module.playOrbit(...bounds);
+      }).catch(() => {});
+      return () => {
+        active = false;
+        stop?.();
+      };
+    };
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>
