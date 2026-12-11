@@ -454,6 +454,29 @@ class _ChatPageState extends State<ChatPage> {
                                 textAlign: TextAlign.center,
                               ),
                             ),
+                          if (!_closed && _messages.isEmpty)
+                            for (final suggestion in _suggestions)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: OutlinedButton(
+                                  onPressed: _sending
+                                      ? null
+                                      : () => _useSuggestion(suggestion),
+                                  style: OutlinedButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 8,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.auto_awesome, size: 15),
+                                      const SizedBox(width: 8),
+                                      Expanded(child: Text(suggestion)),
+                                    ],
+                                  ),
+                                ),
+                              ),
                           for (final message in _messages)
                             _bubble(context, message),
                         ],
@@ -532,34 +555,19 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
+  void _useSuggestion(String suggestion) {
+    _text.value = TextEditingValue(
+      text: suggestion,
+      selection: TextSelection.collapsed(offset: suggestion.length),
+    );
+    _focus.requestFocus();
+  }
+
   Widget _composer(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (_messages.isEmpty && _suggestions.isNotEmpty)
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Wrap(
-              spacing: 6,
-              children: [
-                for (final suggestion in _suggestions)
-                  ActionChip(
-                    avatar: const Icon(Icons.auto_awesome, size: 15),
-                    label: Text(suggestion),
-                    onPressed: _sending
-                        ? null
-                        : () {
-                            _text.text = suggestion;
-                            _text.selection = TextSelection.collapsed(
-                              offset: suggestion.length,
-                            );
-                            _focus.requestFocus();
-                          },
-                  ),
-              ],
-            ),
-          ),
         if (_sendError != null)
           Text(_sendError!, style: TextStyle(color: colors.error)),
         Padding(
