@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from . import daily, domain as d
+from . import accounts, daily, domain as d, social
 from .db import Database
 
 Mode = Literal["NORMAL", "BLIND"]
@@ -39,9 +39,8 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class Credentials(Input):
+class EmailAddress(Input):
     email: Annotated[str, Field(max_length=254)]
-    password: Annotated[str, Field(min_length=12, max_length=128)]
 
     @field_validator("email")
     @classmethod
@@ -50,6 +49,27 @@ class Credentials(Input):
         if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or email.endswith(".invalid"):
             raise ValueError("Введите корректный email")
         return email
+
+
+class Credentials(EmailAddress):
+    password: Annotated[str, Field(min_length=12, max_length=128)]
+
+
+class Code(Input):
+    code: Annotated[str, Field(min_length=32, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")]
+
+
+class ResetPassword(Credentials, Code):
+    pass
+
+
+class Visibility(Input):
+    visible: bool
+
+
+class DeleteAccount(Input):
+    confirm: Literal[True]
+    password: Annotated[str, Field(min_length=12, max_length=128)] | None = None
 
 
 class Registration(Credentials):
@@ -96,15 +116,35 @@ class DailyResponse(Input):
     action_type: Action
 
 
-class FeedFilters(BaseModel):
-    mode: Mode = "NORMAL"
+class SearchPreferences(Input):
+    city: str | None = None
     min_age: int = Field(default=18, ge=18, le=99)
     max_age: int = Field(default=99, ge=18, le=99)
+    tags: list[str] = Field(default_factory=list, max_length=5)
+
+    def checked(self):
+        if self.min_age > self.max_age or any(tag not in d.TAGS for tag in self.tags):
+            d.error(422, "INVALID_FILTER", "Проверьте диапазон возраста и интересы.")
+        if self.city is not None and self.city not in d.CITIES:
+            d.error(422, "INVALID_FILTER", "Выберите город из списка.")
+        return {**self.model_dump(), "tags": list(dict.fromkeys(self.tags))}
+
+
+class FeedFilters(BaseModel):
+    mode: Mode = "NORMAL"
+    min_age: int | None = Field(default=None, ge=18, le=99)
+    max_age: int | None = Field(default=None, ge=18, le=99)
     tag: str | None = None
 
-    def check_range_and_tag(self):
-        if self.min_age > self.max_age or (self.tag is not None and self.tag not in d.TAGS):
-            d.error(422, "INVALID_FILTER", "Проверьте диапазон возраста и интерес.")
+    def effective(self, connection, actor):
+        saved = d.search_preferences(connection, actor, self.mode)
+        if self.min_age is not None:
+            saved["min_age"] = self.min_age
+        if self.max_age is not None:
+            saved["max_age"] = self.max_age
+        if self.tag is not None:
+            saved["tags"] = [self.tag]
+        return {"mode": self.mode, **SearchPreferences(**saved).checked()}
 
 
 class Message(Input):
@@ -117,6 +157,19 @@ class Message(Input):
         if not value.strip():
             raise ValueError("Введите сообщение")
         return value
+
+
+class ReadChat(Input):
+    message_id: Id | None = None
+
+
+class ReportMessage(Input):
+    reason: Literal["HARASSMENT", "SPAM", "UNSAFE", "OTHER"]
+    comment: Annotated[str, Field(max_length=500)] = ""
+
+
+class ReviewReport(Input):
+    status: Literal["RESOLVED", "DISMISSED"]
 
 
 class PhotoRequest(Input):
@@ -134,20 +187,37 @@ def get_db(request: Request):
 Db = Annotated[Database, Depends(get_db)]
 
 
-def require_session(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(BEARER)], db: Db):
-    if credentials:
+def require_session(request: Request, credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(BEARER)], db: Db):
+    token = credentials.credentials if credentials else request.cookies.get(accounts.COOKIE)
+    if token:
+        if not credentials and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            origin = request.headers.get("origin")
+            configured = os.getenv("GREET_PUBLIC_ORIGIN", "").rstrip("/")
+            allowed = {str(request.base_url).rstrip("/"), configured} - {""}
+            if request.headers.get("sec-fetch-site") == "cross-site" or (origin and origin not in allowed):
+                d.error(403, "ORIGIN_DENIED", "Запрос с этого сайта не разрешён.")
         with db.transaction() as connection:
-            token_hash = d.digest(credentials.credentials)
+            token_hash = d.digest(token)
             row = connection.execute(
                 "SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>?",
                 (token_hash, d.now()),
             ).fetchone()
             if row:
+                expected_actor = request.headers.get("X-Greet-Account")
+                if expected_actor and expected_actor != str(row["user_id"]):
+                    d.error(401, "SESSION_CHANGED", "Аккаунт в этой вкладке сменился. Войдите заново.")
                 return row["user_id"], token_hash
     d.error(401, "AUTH_REQUIRED", "Войдите в аккаунт.")
 
 
 Session = Annotated[tuple[int, str], Depends(require_session)]
+
+
+def session_reply(request, response, session):
+    if request.headers.get("X-Greet-Session") == "cookie":
+        return accounts.set_session_cookie(request, response, session)
+    response.headers["Cache-Control"] = "no-store"
+    return session
 
 
 @api.get("/health")
@@ -163,7 +233,7 @@ def catalog():
 
 
 @api.post("/auth/register", status_code=201)
-def register(form: Registration, db: Db):
+def register(form: Registration, db: Db, request: Request, response: Response):
     if not 18 <= d.years(form.birth_date) <= 99:
         d.error(422, "AGE_NOT_SUPPORTED", "В прототипе доступны знакомства с 18 до 99 лет.")
     password_hash = PASSWORDS.hash(form.password)
@@ -172,11 +242,14 @@ def register(form: Registration, db: Db):
             actor = d.create_account(connection, form.birth_date, form.email, password_hash)
         except sqlite3.IntegrityError:
             d.error(409, "EMAIL_IN_USE", "Аккаунт с этим email уже существует.")
-        return d.session(connection, actor)
+        session = d.session(connection, actor)
+        code = accounts.issue_code(connection, actor, "VERIFY_EMAIL")
+    sent = accounts.deliver_code(db, actor, form.email, "VERIFY_EMAIL", code)
+    return session_reply(request, response, {**session, "email_sent": sent})
 
 
 @api.post("/auth/login")
-def login(form: Credentials, db: Db):
+def login(form: Credentials, db: Db, request: Request, response: Response):
     with db.transaction() as connection:
         account = connection.execute(
             "SELECT id, password_hash FROM accounts WHERE email = ? AND is_demo = 0", (form.email,)
@@ -188,19 +261,77 @@ def login(form: Credentials, db: Db):
     if not account:
         d.error(401, "INVALID_LOGIN", "Проверьте email и пароль.")
     with db.transaction(write=True) as connection:
-        return d.session(connection, account["id"])
+        # A concurrent reset must not issue a session using the old password.
+        current = connection.execute("SELECT password_hash FROM accounts WHERE id=?", (account["id"],)).fetchone()
+        if not current or current["password_hash"] != account["password_hash"]:
+            d.error(401, "INVALID_LOGIN", "Проверьте email и пароль.")
+        return session_reply(request, response, d.session(connection, account["id"]))
 
 
 @api.post("/auth/demo", status_code=201)
-def demo(db: Db):
+def demo(db: Db, request: Request, response: Response):
     with db.transaction(write=True) as connection:
-        return d.demo_session(connection)
+        return session_reply(request, response, d.demo_session(connection))
 
 
 @api.post("/auth/logout", status_code=204)
-def logout(auth: Session, db: Db):
+def logout(auth: Session, db: Db, request: Request, response: Response):
     with db.transaction(write=True) as connection:
         connection.execute("DELETE FROM sessions WHERE token_hash = ?", (auth[1],))
+    accounts.discard_session_cookie(request, response)
+    response.status_code = 204
+    return response
+
+
+@api.post("/auth/email/resend")
+def resend_email(auth: Session, db: Db):
+    actor = auth[0]
+    with db.transaction(write=True) as connection:
+        user = d.profile(connection, actor)
+        if d.verified(user):
+            return {"sent": False, "verified": True}
+        code = accounts.issue_code(connection, actor, "VERIFY_EMAIL")
+    if code is None:
+        d.error(429, "CODE_COOLDOWN", "Подождите минуту до повторного запроса.")
+    sent = accounts.deliver_code(db, actor, user["email"], "VERIFY_EMAIL", code)
+    if not sent:
+        d.error(503, "EMAIL_UNAVAILABLE", "Не удалось отправить письмо. Повторите попытку позже.")
+    return {"sent": True, "verified": False}
+
+
+@api.post("/auth/email/verify", status_code=204)
+def verify_email(form: Code, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        accounts.consume_code(connection, auth[0], "VERIFY_EMAIL", form.code)
+        connection.execute("UPDATE accounts SET email_verified_at=? WHERE id=?", (d.now(), auth[0]))
+    return Response(status_code=204)
+
+
+@api.post("/auth/password-reset/request", status_code=202)
+def request_password_reset(form: EmailAddress, db: Db):
+    with db.transaction(write=True) as connection:
+        account = connection.execute("SELECT id FROM accounts WHERE email=? AND is_demo=0", (form.email,)).fetchone()
+        code = accounts.issue_code(connection, account["id"], "RESET_PASSWORD") if account else None
+    if account:
+        accounts.deliver_code(db, account["id"], form.email, "RESET_PASSWORD", code)
+    return {"accepted": True}
+
+
+@api.post("/auth/password-reset/confirm", status_code=204)
+def confirm_password_reset(form: ResetPassword, db: Db):
+    password_hash = PASSWORDS.hash(form.password)
+    with db.transaction(write=True) as connection:
+        account = connection.execute("SELECT id FROM accounts WHERE email=? AND is_demo=0", (form.email,)).fetchone()
+        if not account:
+            d.error(422, "INVALID_CODE", "Код неверный или истёк. Запросите новый.")
+        actor = account["id"]
+        accounts.consume_code(connection, actor, "RESET_PASSWORD", form.code)
+        connection.execute(
+            "UPDATE accounts SET password_hash=?, email_verified_at=COALESCE(email_verified_at, ?) WHERE id=?",
+            (password_hash, d.now(), actor),
+        )
+        connection.execute("DELETE FROM account_codes WHERE user_id=? AND purpose='VERIFY_EMAIL'", (actor,))
+        connection.execute("DELETE FROM sessions WHERE user_id=?", (actor,))
     return Response(status_code=204)
 
 
@@ -232,26 +363,79 @@ def edit_profile(form: ProfileEdit, auth: Session, db: Db, response: Response,
 
 
 def current_profile(user, response):
+    if user is None:
+        d.error(401, "AUTH_REQUIRED", "Войдите в аккаунт.")
     response.headers["ETag"] = f'"{user["version"]}"'
-    return d.self_card(user)
+    response.headers["Cache-Control"] = "no-store"
+    return {**d.self_card(user), "moderator": accounts.is_moderator(user)}
+
+
+@api.put("/users/me/visibility")
+def update_visibility(form: Visibility, auth: Session, db: Db, response: Response):
+    with db.transaction(write=True) as connection:
+        actor = auth[0]
+        changed = connection.execute(
+            "UPDATE profiles SET visible=?, version=version+1 WHERE user_id=? AND visible<>? RETURNING user_id",
+            (form.visible, actor, form.visible),
+        ).fetchone()
+        if changed and not form.visible:
+            daily.invalidate_profile(connection, actor)
+        return current_profile(d.profile(connection, actor), response)
+
+
+@api.delete("/users/me", status_code=204)
+def remove_account(form: DeleteAccount, auth: Session, db: Db, request: Request, response: Response):
+    with db.transaction(write=True) as connection:
+        account = connection.execute(
+            "SELECT password_hash,is_demo FROM accounts WHERE id=?", (auth[0],),
+        ).fetchone()
+        if not account:
+            d.error(401, "AUTH_REQUIRED", "Войдите в аккаунт.")
+        if not account["is_demo"]:
+            try:
+                PASSWORDS.verify(account["password_hash"], form.password or "")
+            except VerifyMismatchError:
+                d.error(403, "INVALID_PASSWORD", "Неверный пароль.")
+        connection.execute("DELETE FROM accounts WHERE id=?", (auth[0],))
+    accounts.discard_session_cookie(request, response)
+    response.status_code = 204
+    return response
+
+
+@api.get("/users/me/search-preferences/{mode}")
+def get_search_preferences(mode: Mode, auth: Session, db: Db):
+    with db.transaction() as connection:
+        return d.search_preferences(connection, auth[0], mode)
+
+
+@api.put("/users/me/search-preferences/{mode}")
+def update_search_preferences(mode: Mode, form: SearchPreferences, auth: Session, db: Db):
+    preferences = form.checked()
+    with db.transaction(write=True) as connection:
+        connection.execute(
+            """INSERT INTO search_preferences VALUES (?,?,?,?,?,?)
+               ON CONFLICT(user_id,mode) DO UPDATE SET city=excluded.city, min_age=excluded.min_age,
+                   max_age=excluded.max_age, tags=excluded.tags""",
+            (auth[0], mode, preferences["city"], preferences["min_age"], preferences["max_age"],
+             json.dumps(preferences["tags"])),
+        )
+    return preferences
 
 
 @api.get("/recommendations")
 def recommendations(auth: Session, db: Db, filters: Annotated[FeedFilters, Query()]):
-    filters.check_range_and_tag()
     with db.transaction() as connection:
         viewer = d.profile(connection, auth[0])
-        cards = d.ranked_cards(connection, viewer, **filters.model_dump())
+        cards = d.ranked_cards(connection, viewer, **filters.effective(connection, auth[0]))
         return {"items": cards[:20], "next_cursor": None}
 
 
 @api.get("/daily-recommendation")
 def daily_recommendation(auth: Session, db: Db, filters: Annotated[FeedFilters, Query()], response: Response):
-    filters.check_range_and_tag()
     response.headers["Cache-Control"] = "no-store"
     # First access can issue an offer. Serialize selection and insertion for competing requests.
     with db.transaction(write=True) as connection:
-        return daily.recommendation(connection, auth[0], **filters.model_dump())
+        return daily.recommendation(connection, auth[0], **filters.effective(connection, auth[0]))
 
 
 @api.post("/daily-recommendation/{offer_id}/response")
@@ -267,7 +451,7 @@ def daily_response(offer_id: Id, form: DailyResponse, auth: Session, db: Db):
 def public_profile(user_id: Id, auth: Session, db: Db, mode: Mode = "NORMAL"):
     with db.transaction() as connection:
         viewer, target = d.profile(connection, auth[0]), d.profile(connection, user_id)
-        if not d.can_discover(connection, viewer, target, mode) or not d.compatible(viewer, target):
+        if not d.can_discover(connection, viewer, target, mode) or not d.search_compatible(connection, viewer, target, mode):
             d.error(404, "PROFILE_NOT_FOUND", "Анкета недоступна.")
         return d.card(target, mode, viewer)
 
@@ -278,7 +462,7 @@ def react(user_id: Id, form: Reaction, auth: Session, db: Db):
     mode, action = form.mode, form.action_type
     with db.transaction(write=True) as connection:
         viewer, target = d.profile(connection, actor), d.profile(connection, user_id)
-        if not d.can_discover(connection, viewer, target, mode) or not d.compatible(viewer, target):
+        if not d.can_discover(connection, viewer, target, mode) or not d.search_compatible(connection, viewer, target, mode):
             d.error(404, "PROFILE_NOT_FOUND", "Анкета недоступна.")
         chat_id = d.apply_reaction(connection, actor, user_id, mode, action, d.now(), source="FEED")
         return d.reaction_result(chat_id)
@@ -293,6 +477,7 @@ def chat_card(connection, chat, viewer, other):
         "partner": d.card(other, chat["mode"], viewer),
         "last_message": last["text"] if last else None,
         "last_message_at": d.iso(last["sent_at"]) if last else None,
+        "unread_count": social.unread_messages(connection, viewer["user_id"], chat["id"]),
     }
 
 
@@ -314,7 +499,7 @@ def chats(auth: Session, db: Db):
             if d.blocked(connection, actor, other):
                 card["partner"] = {"id": str(other), "name": "Контакт заблокирован"}
             items.append(card)
-        return {"items": items, "next_cursor": None}
+        return {"items": items, "next_cursor": None, "unread_count": sum(item["unread_count"] for item in items)}
 
 
 @api.get("/chats/{chat_id}")
@@ -355,6 +540,33 @@ def messages(chat_id: Id, auth: Session, db: Db,
         return {"items": [message_data(row) for row in reversed(rows[:30])], "has_more": len(rows) > 30}
 
 
+@api.put("/chats/{chat_id}/read", status_code=204)
+def read_chat(chat_id: Id, form: ReadChat, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        d.get_chat(connection, auth[0], chat_id)
+        social.read_chat(connection, auth[0], chat_id, form.message_id)
+    return Response(status_code=204)
+
+
+@api.get("/notifications")
+def notifications(auth: Session, db: Db, response: Response,
+                  since: Annotated[int | None, Query(ge=0, lt=2**63)] = None):
+    response.headers["Cache-Control"] = "no-store"
+    with db.transaction() as connection:
+        return social.inbox(connection, auth[0], since)
+
+
+@api.put("/notifications/{notification_id}/read", status_code=204)
+def read_notification(notification_id: Id, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        if not connection.execute(
+            """UPDATE notifications SET read_at=COALESCE(read_at, ?) WHERE id=? AND user_id=? RETURNING id""",
+            (d.now(), notification_id, auth[0]),
+        ).fetchone():
+            d.error(404, "NOTIFICATION_NOT_FOUND", "Уведомление не найдено.")
+    return Response(status_code=204)
+
+
 @api.post("/chats/{chat_id}/messages", status_code=201)
 def send_message(chat_id: Id, form: Message, auth: Session, db: Db, response: Response):
     actor = auth[0]
@@ -375,15 +587,17 @@ def send_message(chat_id: Id, form: Message, auth: Session, db: Db, response: Re
                VALUES (?,?,?,?,?) RETURNING *""",
             (chat_id, actor, client_id, form.text, d.now()),
         ).fetchone()
+        d.notify(connection, other, chat_id, "MESSAGE", item["id"])
         if d.profile(connection, actor)["is_demo"] and not connection.execute(
             "SELECT 1 FROM messages WHERE chat_id=? AND sender_id=?", (chat_id, other)
         ).fetchone():
-            connection.execute(
+            reply = connection.execute(
                 """INSERT INTO messages(chat_id,sender_id,client_message_id,text,sent_at)
-                   VALUES (?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?) RETURNING id""",
                 (chat_id, other, f"demo-{item['id']}",
                  "Привет! Рада знакомству 👋 Чем любишь заниматься на выходных?", d.now()),
-            )
+            ).fetchone()
+            d.notify(connection, actor, chat_id, "MESSAGE", reply["id"])
         return message_data(item)
 
 
@@ -396,6 +610,32 @@ def suggestions(chat_id: Id, auth: Session, db: Db):
         texts = [f"У тебя в интересах «{tag}». Расскажешь, что тебе особенно нравится?"
                  for tag in card["common_interests"][:3]]
         return {"items": texts or ["Привет! Как тебе нравится проводить выходные?"]}
+
+
+@api.post("/messages/{message_id}/report")
+def report_message(message_id: Id, form: ReportMessage, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        return social.report_message(connection, auth[0], message_id, form.reason, form.comment)
+
+
+def require_moderator(connection, actor):
+    if not accounts.is_moderator(d.profile(connection, actor)):
+        d.error(403, "MODERATOR_REQUIRED", "Доступно только модераторам.")
+
+
+@api.get("/moderation/reports")
+def moderation_queue(auth: Session, db: Db, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    with db.transaction() as connection:
+        require_moderator(connection, auth[0])
+        return social.moderation_queue(connection)
+
+
+@api.patch("/moderation/reports/{report_id}")
+def review_report(report_id: Id, form: ReviewReport, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        require_moderator(connection, auth[0])
+        return social.review_report(connection, auth[0], report_id, form.status)
 
 
 def close_chats(connection, ids):
@@ -500,7 +740,7 @@ def photo_access(connection, actor, owner, photo_id, mode, chat_id):
             (actor, owner, photo_id, chat_id),
         ).fetchone())
     viewer, target = d.profile(connection, actor), d.profile(connection, owner)
-    if d.can_discover(connection, viewer, target, "NORMAL") and d.compatible(viewer, target):
+    if d.can_discover(connection, viewer, target, "NORMAL") and d.search_compatible(connection, viewer, target, "NORMAL"):
         return True
     low, high = d.ordered_pair(actor, owner)
     return bool(connection.execute(
@@ -598,7 +838,8 @@ def create_app(path=None):
     if cors_origins:
         application.add_middleware(CORSMiddleware, allow_origins=cors_origins,
                                    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-                                   allow_headers=["Authorization", "Content-Type", "If-Match"],
+                                   allow_headers=["Authorization", "Content-Type", "If-Match",
+                                                  "X-Greet-Account", "X-Greet-Session"],
                                    expose_headers=["ETag"])
 
     @application.exception_handler(RequestValidationError)

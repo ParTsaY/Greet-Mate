@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 DAY = 86400
+SESSION_LIFETIME = 30 * DAY
 CONSENT_VERSION = "prototype-1"
 GOALS = {
     "COMMUNICATION": "Общение",
@@ -66,23 +67,27 @@ def digest(token):
 def session(db, user_id):
     token = secrets.token_urlsafe(32)
     db.execute(
-        "INSERT INTO sessions VALUES (?, ?, ?)", (digest(token), user_id, now() + DAY)
+        "INSERT INTO sessions VALUES (?, ?, ?)", (digest(token), user_id, now() + SESSION_LIFETIME)
     )
-    return {"access_token": token, "expires_in": DAY}
+    return {"access_token": token, "expires_in": SESSION_LIFETIME}
 
 
 def profile(db, user_id):
     return db.execute(
-        """SELECT p.*, a.birth_date, a.email, a.is_demo, f.id AS photo_id
+        """SELECT p.*, a.birth_date, a.email, a.is_demo, a.email_verified_at, f.id AS photo_id
            FROM profiles p JOIN accounts a ON a.id = p.user_id
            LEFT JOIN photos f ON f.owner_id = a.id WHERE p.user_id = ?""",
         (user_id,),
     ).fetchone()
 
 
+def verified(p):
+    return bool(p and (p["is_demo"] or p["email_verified_at"] is not None))
+
+
 def published(p):
     return bool(
-        p and years(p["birth_date"]) >= 18 and len(p["name"]) >= 2
+        verified(p) and p["visible"] and years(p["birth_date"]) >= 18 and len(p["name"]) >= 2
         and p["city"] in CITIES and len(p["bio"]) >= 20
         and len(json.loads(p["interests"])) >= 3
     )
@@ -135,11 +140,25 @@ def can_discover(db, viewer, candidate, mode):
     )
 
 
-def compatible(viewer, other):
-    return viewer["city"] == other["city"] and viewer["goal"] == other["goal"]
+def search_preferences(db, actor, mode):
+    row = db.execute(
+        "SELECT city,min_age,max_age,tags FROM search_preferences WHERE user_id=? AND mode=?",
+        (actor, mode),
+    ).fetchone()
+    if row:
+        return {**dict(row), "tags": json.loads(row["tags"])}
+    return {"city": None, "min_age": 18, "max_age": 99, "tags": []}
 
 
-def ranked_cards(db, viewer, mode, min_age, max_age, tag):
+def compatible(viewer, other, city=None):
+    return (city or viewer["city"]) == other["city"] and viewer["goal"] == other["goal"]
+
+
+def search_compatible(db, viewer, other, mode):
+    return compatible(viewer, other, search_preferences(db, viewer["user_id"], mode)["city"])
+
+
+def ranked_cards(db, viewer, mode, min_age, max_age, tags, city=None):
     if not published(viewer):
         error(403, "PROFILE_REQUIRED", "Заполните анкету, чтобы увидеть рекомендации.")
     actor = viewer["user_id"]
@@ -151,15 +170,16 @@ def ranked_cards(db, viewer, mode, min_age, max_age, tag):
              AND NOT EXISTS (SELECT 1 FROM chats c WHERE c.mode=? AND
                    ((c.low_user=? AND c.high_user=p.user_id) OR
                     (c.high_user=? AND c.low_user=p.user_id)))""",
-        (viewer["city"], viewer["goal"], actor, viewer["is_demo"], actor, mode,
+        (city or viewer["city"], viewer["goal"], actor, viewer["is_demo"], actor, mode,
          now() - 30 * DAY, mode, actor, actor),
     ).fetchall()
     cards = []
+    selected_tags = set(tags)
     for row in ids:
         candidate = profile(db, row["user_id"])
         if can_discover(db, viewer, candidate, mode):
             item = card(candidate, mode, viewer)
-            if min_age <= item["age"] <= max_age and (not tag or tag in item["interests"]):
+            if min_age <= item["age"] <= max_age and (not selected_tags or selected_tags.intersection(item["interests"])):
                 cards.append(item)
     day = today().isoformat()
     cards.sort(key=lambda item: (-len(item["common_interests"]), digest(f'{actor}:{item["id"]}:{day}')))
@@ -169,6 +189,13 @@ def ranked_cards(db, viewer, mode, min_age, max_age, tag):
 def reaction_result(chat_id):
     result_id = str(chat_id) if chat_id is not None else None
     return {"is_match": result_id is not None, "match_id": result_id, "chat_id": result_id}
+
+
+def notify(db, user_id, chat_id, kind, message_id=None):
+    db.execute(
+        "INSERT INTO notifications(user_id,chat_id,kind,message_id,created_at) VALUES (?,?,?,?,?)",
+        (user_id, chat_id, kind, message_id, now()),
+    )
 
 
 def apply_reaction(db, actor, target, mode, action, timestamp, *, source):
@@ -196,11 +223,14 @@ def apply_reaction(db, actor, target, mode, action, timestamp, *, source):
         (target, actor, mode),
     ).fetchone()
     if mutual:
-        db.execute(
+        created = db.execute(
             """INSERT INTO chats(low_user,high_user,mode) VALUES (?,?,?)
-               ON CONFLICT(low_user,high_user,mode) DO NOTHING""",
+               ON CONFLICT(low_user,high_user,mode) DO NOTHING RETURNING id""",
             (low, high, mode),
-        )
+        ).fetchone()
+        if created:
+            notify(db, actor, created["id"], "MATCH")
+            notify(db, target, created["id"], "MATCH")
     chat = db.execute(
         "SELECT id FROM chats WHERE low_user=? AND high_user=? AND mode=? AND closed_at IS NULL",
         (low, high, mode),
@@ -237,10 +267,19 @@ def self_card(p):
         incomplete.append("bio")
     if len(data["interests"]) < 3:
         incomplete.append("interests")
+    status = "ONBOARDING"
+    if not verified(p):
+        status = "EMAIL_UNVERIFIED"
+    elif not p["visible"]:
+        status = "PAUSED"
+    elif published(p):
+        status = "ACTIVE"
     data.update(
         birth_date=p["birth_date"],
-        status="ACTIVE" if published(p) else "ONBOARDING",
+        status=status,
         email=p["email"],
+        email_verified=verified(p),
+        visible=bool(p["visible"]),
         demo=bool(p["is_demo"]),
         completion=40 + 10 * ("name" not in incomplete) + 10 * ("city" not in incomplete)
         + 15 * ("bio" not in incomplete) + 15 * ("interests" not in incomplete),

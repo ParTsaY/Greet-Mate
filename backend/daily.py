@@ -17,13 +17,13 @@ def available_profile(db, offer, viewer):
     target = d.profile(db, offer["target_id"])
     if d.can_discover(db, viewer, target, offer["mode"]):
         snapshot = json.loads(offer["filter_snapshot"])
-        if d.compatible(viewer, target) and viewer["goal"] == snapshot["goal"]:
+        if d.compatible(viewer, target, snapshot["city"]) and viewer["goal"] == snapshot["goal"]:
             return target
     db.execute("UPDATE daily_recommendations SET unavailable=1 WHERE id=?", (offer["id"],))
     return None
 
 
-def recommendation(db, actor, mode, min_age, max_age, tag):
+def recommendation(db, actor, mode, min_age, max_age, tags, city=None):
     timestamp = d.now()
     viewer = d.profile(db, actor)
     offer = db.execute(
@@ -32,12 +32,12 @@ def recommendation(db, actor, mode, min_age, max_age, tag):
         (actor, timestamp),
     ).fetchone()
     if offer is None:
-        cards = d.ranked_cards(db, viewer, mode, min_age, max_age, tag)
+        cards = d.ranked_cards(db, viewer, mode, min_age, max_age, tags, city)
         if not cards:
             return {"server_now": d.iso(timestamp), "recommendation": None}
         snapshot = json.dumps({
-            "city": viewer["city"], "goal": viewer["goal"],
-            "min_age": min_age, "max_age": max_age, "tag": tag,
+            "city": city or viewer["city"], "goal": viewer["goal"],
+            "min_age": min_age, "max_age": max_age, "tags": tags,
         }, ensure_ascii=False)
         offer = db.execute(
             """INSERT INTO daily_recommendations
@@ -51,6 +51,14 @@ def recommendation(db, actor, mode, min_age, max_age, tag):
         profile_card = d.card(target, offer["mode"], viewer) if target else None
 
     status = "UNAVAILABLE" if profile_card is None else ("RESPONDED" if offer["response"] else "ACTIVE")
+    chat_id = None
+    if status == "RESPONDED" and offer["response"] == "LIKE":
+        low, high = d.ordered_pair(actor, offer["target_id"])
+        chat = db.execute(
+            "SELECT id FROM chats WHERE low_user=? AND high_user=? AND mode=? AND closed_at IS NULL",
+            (low, high, offer["mode"]),
+        ).fetchone()
+        chat_id = str(chat["id"]) if chat else None
     return {
         "server_now": d.iso(timestamp),
         "recommendation": {
@@ -61,6 +69,7 @@ def recommendation(db, actor, mode, min_age, max_age, tag):
             "status": status,
             "profile": profile_card,
             "response": offer["response"],
+            "chat_id": chat_id,
             "responded_at": d.iso(offer["responded_at"]) if offer["responded_at"] is not None else None,
         },
     }

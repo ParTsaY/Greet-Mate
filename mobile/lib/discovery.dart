@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'api.dart';
+import 'daily_card.dart';
 import 'design.dart';
 
 class DiscoveryTab extends StatefulWidget {
@@ -22,8 +23,15 @@ class DiscoveryTab extends StatefulWidget {
   State<DiscoveryTab> createState() => _DiscoveryTabState();
 }
 
-typedef Filters = ({int min, int max, String? tag});
-const Filters defaultFilters = (min: 18, max: 99, tag: null);
+typedef Filters = ({int min, int max, List<String> tags, String? city});
+const Filters defaultFilters = (min: 18, max: 99, tags: [], city: null);
+
+Filters _filterFrom(Json data) => (
+  min: data['min_age'] as int,
+  max: data['max_age'] as int,
+  tags: strings(data['tags']),
+  city: data['city'] as String?,
+);
 
 class _DiscoveryTabState extends State<DiscoveryTab> {
   String _mode = 'NORMAL';
@@ -31,6 +39,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
   List<Json> _cards = [];
   bool _loading = true;
   bool _reacting = false;
+  bool _savingFilters = false;
   Object? _error;
   int _requestNumber = 0;
   double _drag = 0;
@@ -60,18 +69,16 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
       _drag = 0;
     });
     try {
-      final data = await widget.api.call(
-        'GET',
-        '/recommendations',
-        query: {
-          'mode': _mode,
-          'min_age': '${_filter.min}',
-          'max_age': '${_filter.max}',
-          if (_filter.tag != null) 'tag': _filter.tag!,
-        },
-      );
+      final mode = _mode;
+      final data = await Future.wait([
+        widget.api.call('GET', '/users/me/search-preferences/$mode'),
+        widget.api.call('GET', '/recommendations', query: {'mode': mode}),
+      ]);
       if (mounted && request == _requestNumber) {
-        setState(() => _cards = items(data));
+        setState(() {
+          _filters[mode] = _filterFrom(data.first);
+          _cards = items(data.last);
+        });
       }
     } catch (error) {
       if (mounted && request == _requestNumber) setState(() => _error = error);
@@ -83,20 +90,49 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
   }
 
   Future<void> _editFilters() async {
+    final mode = _mode;
     final result = await showDialog<Filters>(
       context: context,
       builder: (_) => FilterDialog(
         filter: _filter,
         choices: strings(widget.catalogue['tags']),
+        cities: strings(widget.catalogue['cities']),
       ),
     );
     if (result == null || !mounted) return;
-    _filters[_mode] = result;
-    await _load();
+    setState(() => _savingFilters = true);
+    try {
+      final saved = await widget.api.call(
+        'PUT',
+        '/users/me/search-preferences/$mode',
+        body: {
+          'city': result.city,
+          'min_age': result.min,
+          'max_age': result.max,
+          'tags': result.tags,
+        },
+      );
+      if (!mounted) return;
+      _filters[mode] = _filterFrom(saved);
+      await _load();
+    } catch (error) {
+      if (mounted) showError(context, error);
+    } finally {
+      if (mounted) setState(() => _savingFilters = false);
+    }
+  }
+
+  Future<void> _openDaily() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DailyCardPage(api: widget.api, mode: _mode),
+      ),
+    );
+    if (mounted) await _load();
   }
 
   Future<void> _react(String action) async {
-    if (_cards.isEmpty || _reacting || _loading) return;
+    if (_cards.isEmpty || _reacting || _loading || _savingFilters) return;
     final person = _cards.first;
     setState(() {
       _reacting = true;
@@ -240,7 +276,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                           ),
                           if (_active)
                             Text(
-                              '${widget.profile['city']} · ${(widget.catalogue['goals'] as Json)[widget.profile['goal']]}',
+                              '${_filter.city ?? widget.profile['city']} · ${(widget.catalogue['goals'] as Json)[widget.profile['goal']]}',
                               style: theme.textTheme.bodyMedium,
                             ),
                         ],
@@ -249,7 +285,9 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                     if (_active)
                       IconButton.filledTonal(
                         tooltip: 'Фильтры',
-                        onPressed: _reacting ? null : _editFilters,
+                        onPressed: _reacting || _savingFilters || _loading
+                            ? null
+                            : _editFilters,
                         icon: const Icon(Icons.tune_rounded),
                       ),
                   ],
@@ -267,7 +305,7 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                         ),
                       ],
                       selected: {_mode},
-                      onSelectionChanged: _reacting
+                      onSelectionChanged: _reacting || _savingFilters
                           ? null
                           : (modes) {
                               if (_mode == modes.first) return;
@@ -277,6 +315,17 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
                     ),
                   ),
                   const SizedBox(height: 15),
+                  Panel(
+                    padding: const EdgeInsets.all(4),
+                    child: ListTile(
+                      leading: const Icon(Icons.auto_awesome_outlined),
+                      title: const Text('Анкета дня'),
+                      subtitle: const Text('Одна рекомендация на 24 часа'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: _openDaily,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
                 ],
                 _content(wide: wide),
               ],
@@ -298,6 +347,18 @@ class _DiscoveryTabState extends State<DiscoveryTab> {
 
   Widget _content({required bool wide}) {
     if (!_active) {
+      if (widget.profile['status'] == 'PAUSED') {
+        return StatusPanel(
+          icon: Icons.visibility_off_outlined,
+          title: 'Анкета скрыта',
+          description:
+              'Возобновите показ анкеты в профиле, чтобы вернуться к подбору.',
+          action: FilledButton(
+            onPressed: widget.onProfile,
+            child: const Text('Открыть профиль'),
+          ),
+        );
+      }
       return StatusPanel(
         icon: Icons.person_add_alt_1_outlined,
         title: 'Заполните анкету',
@@ -546,9 +607,15 @@ class PersonInfo extends StatelessWidget {
 }
 
 class FilterDialog extends StatefulWidget {
-  const FilterDialog({super.key, required this.filter, required this.choices});
+  const FilterDialog({
+    super.key,
+    required this.filter,
+    required this.choices,
+    required this.cities,
+  });
   final Filters filter;
   final List<String> choices;
+  final List<String> cities;
 
   @override
   State<FilterDialog> createState() => _FilterDialogState();
@@ -559,11 +626,13 @@ class _FilterDialogState extends State<FilterDialog> {
     widget.filter.min.toDouble(),
     widget.filter.max.toDouble(),
   );
-  late String? _tag = widget.filter.tag;
+  late final _tags = widget.filter.tags.toSet();
+  late String? _city = widget.filter.city;
 
   @override
   Widget build(BuildContext context) => AlertDialog(
     title: const Text('Фильтры'),
+    scrollable: true,
     content: Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -582,15 +651,38 @@ class _FilterDialogState extends State<FilterDialog> {
         ),
         DropdownButtonFormField<String>(
           isExpanded: true,
-          initialValue: _tag ?? '',
-          decoration: const InputDecoration(labelText: 'Интерес'),
+          initialValue: _city ?? '',
+          decoration: const InputDecoration(labelText: 'Город поиска'),
           items: [
-            const DropdownMenuItem(value: '', child: Text('Любой')),
-            for (final tag in widget.choices)
-              DropdownMenuItem(value: tag, child: Text(tag)),
+            const DropdownMenuItem(value: '', child: Text('Город из анкеты')),
+            for (final city in widget.cities)
+              DropdownMenuItem(value: city, child: Text(city)),
           ],
           onChanged: (value) =>
-              setState(() => _tag = value == '' ? null : value),
+              setState(() => _city = value == '' ? null : value),
+        ),
+        const SizedBox(height: 12),
+        const Text('Интересы · до пяти'),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final tag in widget.choices)
+              FilterChip(
+                label: Text(tag),
+                selected: _tags.contains(tag),
+                onSelected: !_tags.contains(tag) && _tags.length == 5
+                    ? null
+                    : (selected) {
+                        setState(() {
+                          if (selected) {
+                            _tags.add(tag);
+                          } else {
+                            _tags.remove(tag);
+                          }
+                        });
+                      },
+              ),
+          ],
         ),
       ],
     ),
@@ -603,7 +695,8 @@ class _FilterDialogState extends State<FilterDialog> {
         onPressed: () => Navigator.pop(context, (
           min: _range.start.round(),
           max: _range.end.round(),
-          tag: _tag,
+          tags: _tags.toList(),
+          city: _city,
         )),
         child: const Text('Применить'),
       ),
