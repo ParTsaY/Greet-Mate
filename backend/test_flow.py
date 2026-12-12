@@ -1,4 +1,5 @@
 import io
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from . import domain
+from .db import MIGRATIONS, Database
 from .main import create_app
 
 
@@ -55,6 +57,174 @@ class FlowTest(unittest.TestCase):
     def reaction(self, auth, target, mode="BLIND", action="LIKE"):
         return self.api("PUT", f"/users/{target}/reaction", headers=auth,
                         json={"mode": mode, "action_type": action})
+
+    def daily_offer(self, auth, **filters):
+        response = self.api("GET", "/daily-recommendation", headers=auth, params=filters)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        return response.json()["recommendation"]
+
+    def daily_reply(self, auth, offer, action="LIKE", **extra):
+        return self.api("POST", f"/daily-recommendation/{offer['id']}/response", headers=auth,
+                        json={"action_type": action, **extra})
+
+    def change_goal(self, auth, goal):
+        current = self.api("GET", "/users/me", headers=auth)
+        fields = ("name", "city", "goal", "bio", "interests", "avatar")
+        body = {key: current.json()[key] for key in fields}
+        body["goal"] = goal
+        edited = self.api("PATCH", "/users/me", headers={**auth, "If-Match": current.headers["ETag"]},
+                          json=body)
+        self.assertEqual(edited.status_code, 200, edited.text)
+
+    def test_daily_uses_feed_filters_and_keeps_original_offer(self):
+        _, viewer = self.account("Daria")
+        matching, _ = self.account("Boris")
+        self.account("Igor", interests=["Книги", "Спорт", "Кино"])
+        self.account("Nina", city="Сортавала")
+        self.account("Mila", goal="ROMANTIC")
+        offer = self.daily_offer(viewer, mode="BLIND", min_age=20, max_age=40, tag="Кофе")
+        self.assertEqual(offer["profile"]["id"], matching)
+        self.assertEqual(offer["mode"], "BLIND")
+        self.assertEqual(offer["status"], "ACTIVE")
+        self.assertNotIn("photo_id", offer["profile"])
+        self.assertNotIn("avatar", offer["profile"])
+        self.assertEqual(self.daily_offer(viewer, mode="NORMAL", tag="Спорт"), offer)
+        with TestClient(create_app(self.path)) as reopened:
+            response = reopened.get("/api/v1/daily-recommendation", headers=viewer)
+        self.assertEqual(response.json()["recommendation"], offer)
+
+    def test_empty_daily_does_not_consume_window(self):
+        _, viewer = self.account("Daria")
+        self.assertIsNone(self.daily_offer(viewer))
+        target, _ = self.account("Boris")
+        self.assertIsNone(self.daily_offer(viewer, min_age=98))
+        self.assertIsNone(self.daily_offer(viewer, tag="Спорт"))
+        with Database(self.path).transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM daily_recommendations").fetchone()[0], 0)
+        self.assertEqual(self.daily_offer(viewer)["profile"]["id"], target)
+
+    def test_daily_expires_at_exact_server_boundary(self):
+        with patch.object(domain, "now", return_value=2_000_000_000) as clock:
+            _, viewer = self.account("Daria")
+            self.account("Boris")
+            offer = self.daily_offer(viewer)
+            self.assertEqual(offer["expires_at"], domain.iso(clock.return_value + domain.DAY))
+            clock.return_value += domain.DAY - 1
+            self.assertEqual(self.daily_offer(viewer)["id"], offer["id"])
+            self.assertEqual(self.daily_reply(viewer, offer, "PASS").status_code, 200)
+            clock.return_value += 1
+            session = self.api("POST", "/auth/login", json={
+                "email": "daria@example.org", "password": "testing 12345",
+            })
+            self.assertEqual(session.status_code, 200, session.text)
+            viewer = {"Authorization": "Bearer " + session.json()["access_token"]}
+            expired = self.daily_reply(viewer, offer, "PASS")
+            self.assertEqual(expired.status_code, 409)
+            self.assertEqual(expired.json()["detail"]["code"], "DAILY_EXPIRED")
+            replacement = self.daily_offer(viewer, mode="BLIND")
+            self.assertNotEqual(replacement["id"], offer["id"])
+            self.assertEqual(replacement["issued_at"], offer["expires_at"])
+
+    def test_daily_is_atomic_on_concurrent_issuance_and_response(self):
+        viewer_id, viewer = self.account("Daria")
+        target_id, _ = self.account("Boris")
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            offers = list(workers.map(lambda _: self.daily_offer(viewer), range(8)))
+            self.assertTrue(all(offer == offers[0] for offer in offers))
+            actions = ["LIKE", "PASS"] * 4
+            replies = list(workers.map(lambda action: self.daily_reply(viewer, offers[0], action), actions))
+        winners = {action for action, reply in zip(actions, replies) if reply.status_code == 200}
+        self.assertEqual(len(winners), 1)
+        winner = winners.pop()
+        successful = replies[actions.index(winner)].json()
+        for action, reply in zip(actions, replies):
+            if action == winner:
+                self.assertEqual(reply.json(), successful)
+            else:
+                self.assertEqual(reply.status_code, 409)
+                self.assertEqual(reply.json()["detail"]["code"], "ALREADY_RESPONDED")
+        self.assertFalse(successful["is_match"])
+        self.assertEqual(successful["source"], "DAILY")
+        with Database(self.path).transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM daily_recommendations").fetchone()[0], 1)
+            reaction = db.execute("SELECT actor,target,action,source FROM reactions").fetchone()
+            self.assertEqual(tuple(reaction), (int(viewer_id), int(target_id), winner, "DAILY"))
+
+    def test_daily_matches_only_in_same_mode_and_preserves_retry_result(self):
+        viewer_id, viewer = self.account("Daria")
+        _, partner = self.account("Boris")
+        offer = self.daily_offer(viewer, mode="BLIND")
+        self.assertFalse(self.reaction(partner, viewer_id, "NORMAL").json()["is_match"])
+        first = self.daily_reply(viewer, offer)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertFalse(first.json()["is_match"])
+        self.assertEqual(self.daily_offer(viewer)["status"], "RESPONDED")
+        mutual = self.reaction(partner, viewer_id, "BLIND")
+        self.assertTrue(mutual.json()["is_match"])
+        self.assertEqual(self.daily_reply(viewer, offer).json(), first.json())
+        chats = self.api("GET", "/chats", headers=viewer).json()["items"]
+        self.assertEqual(len(chats), 1)
+        self.assertEqual(chats[0]["id"], mutual.json()["chat_id"])
+
+    def test_daily_like_reuses_mutual_match_and_checks_owner(self):
+        viewer_id, viewer = self.account("Daria")
+        _, partner = self.account("Boris")
+        offer = self.daily_offer(viewer)
+        self.assertEqual(self.daily_reply(partner, offer).status_code, 404)
+        self.assertEqual(self.daily_reply(viewer, offer, source="FEED").status_code, 422)
+        self.assertFalse(self.reaction(partner, viewer_id, "NORMAL").json()["is_match"])
+        matched = self.daily_reply(viewer, offer)
+        self.assertEqual(matched.status_code, 200, matched.text)
+        self.assertTrue(matched.json()["is_match"])
+        self.assertEqual(self.daily_reply(viewer, offer).json(), matched.json())
+        chats = self.api("GET", "/chats", headers=viewer).json()["items"]
+        self.assertEqual([chat["id"] for chat in chats], [matched.json()["chat_id"]])
+
+    def test_daily_unavailable_after_goal_change_block_or_deletion(self):
+        viewers = [self.account(name, city=city) for name, city in
+                   zip(("Daria", "Mila", "Anya"), domain.CITIES)]
+        targets = [self.account(name, city=city) for name, city in
+                   zip(("Boris", "Igor", "Taras"), domain.CITIES)]
+        for index, ((viewer_id, viewer), (target_id, target)) in enumerate(zip(viewers, targets)):
+            with self.subTest(index=index):
+                offer = self.daily_offer(viewer)
+                self.assertEqual(offer["profile"]["id"], target_id)
+                if index == 0:
+                    self.change_goal(target, "ROMANTIC")
+                    self.change_goal(target, "COMMUNICATION")
+                elif index == 1:
+                    self.assertEqual(self.api("PUT", f"/users/{viewer_id}/block", headers=target).status_code, 204)
+                else:
+                    with Database(self.path).transaction(write=True) as db:
+                        db.execute("DELETE FROM accounts WHERE id=?", (target_id,))
+                unavailable = self.daily_reply(viewer, offer)
+                self.assertEqual(unavailable.status_code, 409)
+                self.assertEqual(unavailable.json()["detail"]["code"], "DAILY_UNAVAILABLE")
+                current = self.daily_offer(viewer, mode="BLIND")
+                self.assertEqual(current["id"], offer["id"])
+                self.assertEqual(current["status"], "UNAVAILABLE")
+                self.assertIsNone(current["profile"])
+
+    def test_daily_migration_preserves_existing_reactions(self):
+        old_path = self.path.with_name("old.sqlite3")
+        database = Database(old_path)
+        connection = sqlite3.connect(old_path)
+        try:
+            connection.executescript((MIGRATIONS / "001_initial.sql").read_text(encoding="utf-8"))
+            connection.execute("PRAGMA user_version=1")
+            a = domain.create_account(connection, date(2000, 1, 1), "one@example.org", None)
+            b = domain.create_account(connection, date(2000, 1, 1), "two@example.org", None)
+            connection.execute("INSERT INTO reactions VALUES (?,?, 'NORMAL','LIKE',?)", (a, b, domain.now()))
+            connection.commit()
+        finally:
+            connection.close()
+        database.migrate()
+        database.migrate()
+        with database.transaction() as migrated:
+            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 2)
+            row = migrated.execute("SELECT actor,target,action,source FROM reactions").fetchone()
+            self.assertEqual(tuple(row), (a, b, "LIKE", "FEED"))
 
     def test_mutual_match_message_and_persistence(self):
         first, a = self.account("Anna")

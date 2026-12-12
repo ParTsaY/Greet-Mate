@@ -135,6 +135,79 @@ def can_discover(db, viewer, candidate, mode):
     )
 
 
+def compatible(viewer, other):
+    return viewer["city"] == other["city"] and viewer["goal"] == other["goal"]
+
+
+def ranked_cards(db, viewer, mode, min_age, max_age, tag):
+    if not published(viewer):
+        error(403, "PROFILE_REQUIRED", "Заполните анкету, чтобы увидеть рекомендации.")
+    actor = viewer["user_id"]
+    ids = db.execute(
+        """SELECT p.user_id FROM profiles p JOIN accounts a ON p.user_id = a.id
+           WHERE p.city=? AND p.goal=? AND p.user_id<>? AND a.is_demo=?
+             AND NOT EXISTS (SELECT 1 FROM reactions r WHERE r.actor=? AND r.target=p.user_id
+                   AND r.mode=? AND (r.action='LIKE' OR r.updated_at>?))
+             AND NOT EXISTS (SELECT 1 FROM chats c WHERE c.mode=? AND
+                   ((c.low_user=? AND c.high_user=p.user_id) OR
+                    (c.high_user=? AND c.low_user=p.user_id)))""",
+        (viewer["city"], viewer["goal"], actor, viewer["is_demo"], actor, mode,
+         now() - 30 * DAY, mode, actor, actor),
+    ).fetchall()
+    cards = []
+    for row in ids:
+        candidate = profile(db, row["user_id"])
+        if can_discover(db, viewer, candidate, mode):
+            item = card(candidate, mode, viewer)
+            if min_age <= item["age"] <= max_age and (not tag or tag in item["interests"]):
+                cards.append(item)
+    day = today().isoformat()
+    cards.sort(key=lambda item: (-len(item["common_interests"]), digest(f'{actor}:{item["id"]}:{day}')))
+    return cards
+
+
+def reaction_result(chat_id):
+    result_id = str(chat_id) if chat_id is not None else None
+    return {"is_match": result_id is not None, "match_id": result_id, "chat_id": result_id}
+
+
+def apply_reaction(db, actor, target, mode, action, timestamp, *, source):
+    low, high = ordered_pair(actor, target)
+    changed = db.execute(
+        """INSERT INTO reactions(actor,target,mode,action,updated_at,source) VALUES (?,?,?,?,?,?)
+           ON CONFLICT(actor,target,mode) DO UPDATE SET action=excluded.action,
+               updated_at=excluded.updated_at, source=excluded.source
+           WHERE reactions.action<>excluded.action OR
+                 (excluded.source='DAILY' AND reactions.source<>'DAILY') OR
+                 (reactions.action='PASS' AND reactions.updated_at <= ?)""",
+        (actor, target, mode, action, timestamp, source, timestamp - 30 * DAY),
+    ).rowcount
+    if changed and mode == "BLIND" and action == "LIKE":
+        db.execute(
+            """INSERT INTO blind_pair_guards VALUES (?, ?, ?)
+               ON CONFLICT(low_user,high_user) DO UPDATE SET expires_at=excluded.expires_at""",
+            (low, high, timestamp + 30 * DAY),
+        )
+    if action != "LIKE":
+        return None
+
+    mutual = db.execute(
+        "SELECT 1 FROM reactions WHERE actor=? AND target=? AND mode=? AND action='LIKE'",
+        (target, actor, mode),
+    ).fetchone()
+    if mutual:
+        db.execute(
+            """INSERT INTO chats(low_user,high_user,mode) VALUES (?,?,?)
+               ON CONFLICT(low_user,high_user,mode) DO NOTHING""",
+            (low, high, mode),
+        )
+    chat = db.execute(
+        "SELECT id FROM chats WHERE low_user=? AND high_user=? AND mode=? AND closed_at IS NULL",
+        (low, high, mode),
+    ).fetchone()
+    return chat["id"] if chat else None
+
+
 def card(p, mode, viewer=None):
     interests = json.loads(p["interests"])
     common = set(json.loads(viewer["interests"])) if viewer is not None else set()
@@ -213,7 +286,7 @@ def demo_session(db):
             (candidate, (DEMO_PHOTOS / f"{photo_name}.jpg").read_bytes()),
         )
         db.executemany(
-            "INSERT INTO reactions VALUES (?, ?, ?, 'LIKE', ?)",
+            "INSERT INTO reactions(actor,target,mode,action,updated_at) VALUES (?, ?, ?, 'LIKE', ?)",
             [(candidate, viewer, mode, now()) for mode in ("NORMAL", "BLIND")],
         )
     return session(db, viewer)

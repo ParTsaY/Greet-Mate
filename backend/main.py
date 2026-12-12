@@ -22,10 +22,11 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from . import domain as d
+from . import daily, domain as d
 from .db import Database
 
 Mode = Literal["NORMAL", "BLIND"]
+Action = Literal["LIKE", "PASS"]
 Id = Annotated[int, Field(gt=0, lt=2**63)]
 MAX_UPLOAD = 10 * 1024 * 1024
 PASSWORDS = PasswordHasher()
@@ -88,7 +89,22 @@ class ProfileEdit(Input):
 
 class Reaction(Input):
     mode: Mode
-    action_type: Literal["LIKE", "PASS"]
+    action_type: Action
+
+
+class DailyResponse(Input):
+    action_type: Action
+
+
+class FeedFilters(BaseModel):
+    mode: Mode = "NORMAL"
+    min_age: int = Field(default=18, ge=18, le=99)
+    max_age: int = Field(default=99, ge=18, le=99)
+    tag: str | None = None
+
+    def check_range_and_tag(self):
+        if self.min_age > self.max_age or (self.tag is not None and self.tag not in d.TAGS):
+            d.error(422, "INVALID_FILTER", "Проверьте диапазон возраста и интерес.")
 
 
 class Message(Input):
@@ -191,7 +207,7 @@ def logout(auth: Session, db: Db):
 @api.get("/users/me")
 def me(auth: Session, db: Db, response: Response):
     with db.transaction() as connection:
-        return current_profile(connection, auth[0], response)
+        return current_profile(d.profile(connection, auth[0]), response)
 
 
 @api.patch("/users/me")
@@ -208,63 +224,50 @@ def edit_profile(form: ProfileEdit, auth: Session, db: Db, response: Response,
                version=version+1 WHERE user_id=?""",
             (form.name, form.city, form.goal, form.bio, json.dumps(form.interests), form.avatar, auth[0]),
         )
-        return current_profile(connection, auth[0], response)
+        updated = d.profile(connection, auth[0])
+        if (form.goal != user["goal"] or form.city != user["city"]
+                or (d.published(user) and not d.published(updated))):
+            daily.invalidate_profile(connection, auth[0])
+        return current_profile(updated, response)
 
 
-def current_profile(connection, actor, response):
-    user = d.profile(connection, actor)
+def current_profile(user, response):
     response.headers["ETag"] = f'"{user["version"]}"'
     return d.self_card(user)
 
 
-def compatible(viewer, other):
-    return viewer["city"] == other["city"] and viewer["goal"] == other["goal"]
-
-
 @api.get("/recommendations")
-def recommendations(
-    auth: Session, db: Db, mode: Mode = "NORMAL",
-    min_age: Annotated[int, Query(ge=18, le=99)] = 18,
-    max_age: Annotated[int, Query(ge=18, le=99)] = 99,
-    tag: str | None = None,
-):
-    if min_age > max_age or (tag is not None and tag not in d.TAGS):
-        d.error(422, "INVALID_FILTER", "Проверьте диапазон возраста и интерес.")
+def recommendations(auth: Session, db: Db, filters: Annotated[FeedFilters, Query()]):
+    filters.check_range_and_tag()
     with db.transaction() as connection:
-        actor = auth[0]
-        viewer = d.profile(connection, actor)
-        if not d.published(viewer):
-            d.error(403, "PROFILE_REQUIRED", "Заполните анкету, чтобы увидеть рекомендации.")
-        ids = connection.execute(
-            """SELECT p.user_id FROM profiles p JOIN accounts a ON p.user_id = a.id
-               WHERE p.city=? AND p.goal=? AND p.user_id<>? AND a.is_demo=?
-                 AND NOT EXISTS (SELECT 1 FROM reactions r WHERE r.actor=? AND r.target=p.user_id
-                       AND r.mode=? AND (r.action='LIKE' OR r.updated_at>?))
-                 AND NOT EXISTS (SELECT 1 FROM chats c WHERE c.mode=? AND
-                       ((c.low_user=? AND c.high_user=p.user_id) OR
-                        (c.high_user=? AND c.low_user=p.user_id)))""",
-            (viewer["city"], viewer["goal"], actor, viewer["is_demo"], actor, mode,
-             d.now() - 30 * d.DAY, mode, actor, actor),
-        ).fetchall()
-        cards = []
-        for row in ids:
-            candidate = d.profile(connection, row["user_id"])
-            if d.can_discover(connection, viewer, candidate, mode):
-                item = d.card(candidate, mode, viewer)
-                if min_age <= item["age"] <= max_age and (not tag or tag in item["interests"]):
-                    cards.append(item)
-        cards.sort(key=lambda item: (
-            -len(item["common_interests"]),
-            d.digest(f'{actor}:{item["id"]}:{d.today().isoformat()}'),
-        ))
+        viewer = d.profile(connection, auth[0])
+        cards = d.ranked_cards(connection, viewer, **filters.model_dump())
         return {"items": cards[:20], "next_cursor": None}
+
+
+@api.get("/daily-recommendation")
+def daily_recommendation(auth: Session, db: Db, filters: Annotated[FeedFilters, Query()], response: Response):
+    filters.check_range_and_tag()
+    response.headers["Cache-Control"] = "no-store"
+    # First access can issue an offer. Serialize selection and insertion for competing requests.
+    with db.transaction(write=True) as connection:
+        return daily.recommendation(connection, auth[0], **filters.model_dump())
+
+
+@api.post("/daily-recommendation/{offer_id}/response")
+def daily_response(offer_id: Id, form: DailyResponse, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        result = daily.respond(connection, auth[0], offer_id, form.action_type)
+    if result is None:
+        d.error(409, "DAILY_UNAVAILABLE", "Анкета дня больше недоступна.")
+    return result
 
 
 @api.get("/users/{user_id}/profile")
 def public_profile(user_id: Id, auth: Session, db: Db, mode: Mode = "NORMAL"):
     with db.transaction() as connection:
         viewer, target = d.profile(connection, auth[0]), d.profile(connection, user_id)
-        if not d.can_discover(connection, viewer, target, mode) or not compatible(viewer, target):
+        if not d.can_discover(connection, viewer, target, mode) or not d.compatible(viewer, target):
             d.error(404, "PROFILE_NOT_FOUND", "Анкета недоступна.")
         return d.card(target, mode, viewer)
 
@@ -275,38 +278,10 @@ def react(user_id: Id, form: Reaction, auth: Session, db: Db):
     mode, action = form.mode, form.action_type
     with db.transaction(write=True) as connection:
         viewer, target = d.profile(connection, actor), d.profile(connection, user_id)
-        if not d.can_discover(connection, viewer, target, mode) or not compatible(viewer, target):
+        if not d.can_discover(connection, viewer, target, mode) or not d.compatible(viewer, target):
             d.error(404, "PROFILE_NOT_FOUND", "Анкета недоступна.")
-        timestamp = d.now()
-        low, high = d.ordered_pair(actor, user_id)
-        changed = connection.execute(
-            """INSERT INTO reactions VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(actor,target,mode) DO UPDATE SET action=excluded.action, updated_at=excluded.updated_at
-               WHERE reactions.action<>excluded.action OR
-                     (reactions.action='PASS' AND reactions.updated_at <= ?)""",
-            (actor, user_id, mode, action, timestamp, timestamp - 30 * d.DAY),
-        ).rowcount
-        if changed and mode == "BLIND" and action == "LIKE":
-            connection.execute(
-                """INSERT INTO blind_pair_guards VALUES (?, ?, ?)
-                   ON CONFLICT(low_user,high_user) DO UPDATE SET expires_at=excluded.expires_at""",
-                (low, high, timestamp + 30 * d.DAY),
-            )
-        mutual = connection.execute(
-            """SELECT 1 FROM reactions WHERE actor=? AND target=? AND mode=? AND action='LIKE'""",
-            (user_id, actor, mode),
-        ).fetchone()
-        if action == "LIKE" and mutual:
-            connection.execute(
-                """INSERT INTO chats(low_user,high_user,mode) VALUES (?,?,?)
-                   ON CONFLICT(low_user,high_user,mode) DO NOTHING""", (low, high, mode),
-            )
-        chat = connection.execute(
-            "SELECT id, closed_at FROM chats WHERE low_user=? AND high_user=? AND mode=?",
-            (low, high, mode),
-        ).fetchone()
-        chat_id = str(chat["id"]) if action == "LIKE" and chat and chat["closed_at"] is None else None
-        return {"is_match": chat_id is not None, "match_id": chat_id, "chat_id": chat_id}
+        chat_id = d.apply_reaction(connection, actor, user_id, mode, action, d.now(), source="FEED")
+        return d.reaction_result(chat_id)
 
 
 def chat_card(connection, chat, viewer, other):
@@ -525,7 +500,7 @@ def photo_access(connection, actor, owner, photo_id, mode, chat_id):
             (actor, owner, photo_id, chat_id),
         ).fetchone())
     viewer, target = d.profile(connection, actor), d.profile(connection, owner)
-    if d.can_discover(connection, viewer, target, "NORMAL") and compatible(viewer, target):
+    if d.can_discover(connection, viewer, target, "NORMAL") and d.compatible(viewer, target):
         return True
     low, high = d.ordered_pair(actor, owner)
     return bool(connection.execute(
