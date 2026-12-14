@@ -4,3 +4,5 @@ argon2-cffi==25.1.0
 tzdata==2025.3
 Pillow==12.2.0
 python-multipart==0.0.26
+psycopg[binary]==3.3.10
+psycopg-pool==3.3.4

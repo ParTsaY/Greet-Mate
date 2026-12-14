@@ -32,13 +32,13 @@ def discard_session_cookie(request, response):
 def issue_code(db, user_id, purpose):
     timestamp = d.now()
     previous = db.execute(
-        "SELECT created_at FROM account_codes WHERE user_id=? AND purpose=?", (user_id, purpose),
+        "SELECT created_at FROM account_codes WHERE user_id=%s AND purpose=%s", (user_id, purpose),
     ).fetchone()
     if previous and timestamp < previous["created_at"] + CODE_COOLDOWN:
         return None
     code = secrets.token_urlsafe(24)
     db.execute(
-        """INSERT INTO account_codes VALUES (?,?,?,?,?)
+        """INSERT INTO account_codes VALUES (%s,%s,%s,%s,%s)
            ON CONFLICT(user_id,purpose) DO UPDATE SET code_hash=excluded.code_hash,
                created_at=excluded.created_at, expires_at=excluded.expires_at""",
         (user_id, purpose, d.digest(code), timestamp, timestamp + CODE_LIFETIME),
@@ -48,7 +48,7 @@ def issue_code(db, user_id, purpose):
 
 def consume_code(db, user_id, purpose, code):
     consumed = db.execute(
-        """DELETE FROM account_codes WHERE user_id=? AND purpose=? AND code_hash=? AND expires_at>?
+        """DELETE FROM account_codes WHERE user_id=%s AND purpose=%s AND code_hash=%s AND expires_at>%s
            RETURNING user_id""",
         (user_id, purpose, d.digest(code), d.now()),
     ).fetchone()
@@ -88,7 +88,7 @@ def deliver_code(database, user_id, email, purpose, code):
         log.warning("Greet email delivery failed: %s", type(error).__name__)
     with database.transaction(write=True) as db:
         db.execute(
-            "DELETE FROM account_codes WHERE user_id=? AND purpose=? AND code_hash=?",
+            "DELETE FROM account_codes WHERE user_id=%s AND purpose=%s AND code_hash=%s",
             (user_id, purpose, d.digest(code)),
         )
     return False

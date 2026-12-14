@@ -1,27 +1,39 @@
 import io
-import sqlite3
-import tempfile
+import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from . import accounts, domain
-from .db import MIGRATIONS, Database
 from .main import create_app
 
 
-class FlowTest(unittest.TestCase):
+class PostgresTest(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / "test.sqlite3"
-        self.client = self.enterContext(TestClient(create_app(self.path)))
+        dsn = os.environ.get("GREET_TEST_DATABASE_URL")
+        if not dsn:
+            self.fail("Задайте GREET_TEST_DATABASE_URL для интеграционных тестов PostgreSQL.")
+        schema = "greet_test_" + uuid4().hex
+        admin = self.enterContext(psycopg.connect(dsn, autocommit=True))
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        self.addCleanup(admin.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+        self.dsn = make_conninfo(dsn, options=f"-c search_path={schema}")
+
+
+class FlowTest(PostgresTest):
+    def setUp(self):
+        super().setUp()
+        app = create_app(self.dsn)
+        self.client = self.enterContext(TestClient(app))
+        self.db = app.state.db
         self.mail = {}
         self.enterContext(patch.object(accounts, "send_code", side_effect=self.deliver_test_code))
 
@@ -238,7 +250,7 @@ class FlowTest(unittest.TestCase):
         self.assertNotIn("photo_id", offer["profile"])
         self.assertNotIn("avatar", offer["profile"])
         self.assertEqual(self.daily_offer(viewer, mode="NORMAL", tag="Спорт"), offer)
-        with TestClient(create_app(self.path)) as reopened:
+        with TestClient(create_app(self.dsn)) as reopened:
             response = reopened.get("/api/v1/daily-recommendation", headers=viewer)
         self.assertEqual(response.json()["recommendation"], offer)
 
@@ -248,8 +260,8 @@ class FlowTest(unittest.TestCase):
         target, _ = self.account("Boris")
         self.assertIsNone(self.daily_offer(viewer, min_age=98))
         self.assertIsNone(self.daily_offer(viewer, tag="Спорт"))
-        with Database(self.path).transaction() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM daily_recommendations").fetchone()[0], 0)
+        with self.db.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM daily_recommendations").fetchone()["n"], 0)
         self.assertEqual(self.daily_offer(viewer)["profile"]["id"], target)
 
     def test_daily_expires_at_exact_server_boundary(self):
@@ -294,10 +306,10 @@ class FlowTest(unittest.TestCase):
                 self.assertEqual(reply.json()["detail"]["code"], "ALREADY_RESPONDED")
         self.assertFalse(successful["is_match"])
         self.assertEqual(successful["source"], "DAILY")
-        with Database(self.path).transaction() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM daily_recommendations").fetchone()[0], 1)
+        with self.db.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM daily_recommendations").fetchone()["n"], 1)
             reaction = db.execute("SELECT actor,target,action,source FROM reactions").fetchone()
-            self.assertEqual(tuple(reaction), (int(viewer_id), int(target_id), winner, "DAILY"))
+            self.assertEqual(tuple(reaction.values()), (int(viewer_id), int(target_id), winner, "DAILY"))
 
     def test_daily_matches_only_in_same_mode_and_preserves_retry_result(self):
         viewer_id, viewer = self.account("Daria")
@@ -344,8 +356,8 @@ class FlowTest(unittest.TestCase):
                 elif index == 1:
                     self.assertEqual(self.api("PUT", f"/users/{viewer_id}/block", headers=target).status_code, 204)
                 else:
-                    with Database(self.path).transaction(write=True) as db:
-                        db.execute("DELETE FROM accounts WHERE id=?", (target_id,))
+                    with self.db.transaction(write=True) as db:
+                        db.execute("DELETE FROM accounts WHERE id=%s", (target_id,))
                 unavailable = self.daily_reply(viewer, offer)
                 self.assertEqual(unavailable.status_code, 409)
                 self.assertEqual(unavailable.json()["detail"]["code"], "DAILY_UNAVAILABLE")
@@ -353,26 +365,6 @@ class FlowTest(unittest.TestCase):
                 self.assertEqual(current["id"], offer["id"])
                 self.assertEqual(current["status"], "UNAVAILABLE")
                 self.assertIsNone(current["profile"])
-
-    def test_daily_migration_preserves_existing_reactions(self):
-        old_path = self.path.with_name("old.sqlite3")
-        database = Database(old_path)
-        connection = sqlite3.connect(old_path)
-        try:
-            connection.executescript((MIGRATIONS / "001_initial.sql").read_text(encoding="utf-8"))
-            connection.execute("PRAGMA user_version=1")
-            a = domain.create_account(connection, date(2000, 1, 1), "one@example.org", None)
-            b = domain.create_account(connection, date(2000, 1, 1), "two@example.org", None)
-            connection.execute("INSERT INTO reactions VALUES (?,?, 'NORMAL','LIKE',?)", (a, b, domain.now()))
-            connection.commit()
-        finally:
-            connection.close()
-        database.migrate()
-        database.migrate()
-        with database.transaction() as migrated:
-            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 3)
-            row = migrated.execute("SELECT actor,target,action,source FROM reactions").fetchone()
-            self.assertEqual(tuple(row), (a, b, "LIKE", "FEED"))
 
     def test_mutual_match_message_and_persistence(self):
         first, a = self.account("Anna")
@@ -401,9 +393,63 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.api("POST", path, headers=a, json=payload).status_code, 200)
         conflicting = {**payload, "text": "Новый текст"}
         self.assertEqual(self.api("POST", path, headers=a, json=conflicting).status_code, 409)
-        with TestClient(create_app(self.path)) as reopened:
+        with TestClient(create_app(self.dsn)) as reopened:
             history = reopened.get(f"/api/v1{path}", headers=b).json()["items"]
         self.assertEqual([message["text"] for message in history], [payload["text"]])
+
+    def test_concurrent_messages_and_profile_edits(self):
+        first, a = self.account("Anna")
+        second, b = self.account("Boris")
+        self.reaction(a, second, "NORMAL")
+        chat = self.reaction(b, first, "NORMAL").json()["chat_id"]
+        path = f"/chats/{chat}/messages"
+        payload = {"text": "Один ответ", "client_message_id": str(uuid4())}
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            responses = list(workers.map(lambda _: self.api("POST", path, headers=a, json=payload), range(6)))
+        self.assertEqual(sorted(r.status_code for r in responses), [200] * 5 + [201])
+        self.assertEqual(len({r.json()["id"] for r in responses}), 1)
+        self.assertEqual(self.api("GET", "/chats", headers=b).json()["unread_count"], 1)
+        notices = self.api("GET", "/notifications", headers=b).json()["items"]
+        self.assertEqual([item["kind"] for item in notices], ["MESSAGE", "MATCH"])
+
+        current = self.api("GET", "/users/me", headers=a)
+        fields = ("name", "city", "goal", "bio", "interests", "avatar")
+        profile = {field: current.json()[field] for field in fields}
+        headers = {**a, "If-Match": current.headers["ETag"]}
+
+        def rename(name):
+            return self.api("PATCH", "/users/me", headers=headers, json={**profile, "name": name})
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            edits = list(workers.map(rename, ["Аня", "Анна"]))
+        self.assertEqual(sorted(r.status_code for r in edits), [200, 412])
+        saved = next(r.json()["name"] for r in edits if r.status_code == 200)
+        self.assertEqual(self.api("GET", "/users/me", headers=a).json()["name"], saved)
+
+    def test_chat_order_and_history_cursor(self):
+        first, a = self.account("Anna")
+        second, b = self.account("Boris")
+        for mode in ("NORMAL", "BLIND"):
+            self.reaction(a, second, mode)
+            match = self.reaction(b, first, mode).json()
+            if mode == "NORMAL":
+                chat = match["chat_id"]
+        path = f"/chats/{chat}/messages"
+        with self.db.transaction(write=True) as db:
+            db.executemany(
+                "INSERT INTO messages(chat_id, sender_id, client_message_id, text, sent_at) VALUES (%s,%s,%s,%s,%s)",
+                [(int(chat), int(first), str(uuid4()), str(index), domain.now()) for index in range(32)],
+            )
+        items = self.api("GET", "/chats", headers=b).json()["items"]
+        self.assertEqual([item["mode"] for item in items], ["NORMAL", "BLIND"])
+        self.assertEqual(items[0]["last_message"], "31")
+        self.assertIsNone(items[1]["last_message"])
+        page = self.api("GET", path, headers=b).json()
+        self.assertTrue(page["has_more"])
+        before = page["items"][0]["id"]
+        previous = self.api("GET", path, headers=b, params={"before_message_id": before}).json()
+        self.assertFalse(previous["has_more"])
+        self.assertEqual([item["text"] for item in previous["items"]], ["0", "1"])
 
     def test_blind_photo_grant_revoke_replace_block(self):
         first, a = self.account("Anna")
