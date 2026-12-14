@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'api.dart';
 import 'design.dart';
+import 'orbit.dart';
 
 class MatchesTab extends StatefulWidget {
   const MatchesTab({
@@ -92,7 +93,10 @@ class _MatchesTabState extends State<MatchesTab> {
               Row(
                 children: [
                   Expanded(
-                    child: Text('Мэтчи', style: theme.textTheme.headlineMedium),
+                    child: Text(
+                      'Ваши мэтчи',
+                      style: theme.textTheme.headlineMedium,
+                    ),
                   ),
                   IconButton.filledTonal(
                     tooltip: 'Обновить',
@@ -125,7 +129,43 @@ class _MatchesTabState extends State<MatchesTab> {
                   title: 'Пока нет мэтчей',
                   description: 'Если симпатия взаимна, здесь появится чат.',
                 )
-              else if (snapshot.hasData)
+              else if (snapshot.hasData) ...[
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 14),
+                  child: Panel(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 15,
+                    ),
+                    child: Stack(
+                      clipBehavior: Clip.hardEdge,
+                      children: [
+                        Positioned(
+                          right: -17,
+                          top: -28,
+                          width: 145,
+                          height: 110,
+                          child: OrbitArt(color: theme.colorScheme.primary),
+                        ),
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.forum_outlined,
+                              color: theme.colorScheme.primary,
+                            ),
+                            const SizedBox(width: 11),
+                            Expanded(
+                              child: Text(
+                                'Переписка',
+                                style: theme.textTheme.titleLarge,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
                 for (final chat in items(snapshot.data!)) ...[
                   Panel(
                     padding: const EdgeInsets.symmetric(
@@ -169,6 +209,7 @@ class _MatchesTabState extends State<MatchesTab> {
                   ),
                   const SizedBox(height: 8),
                 ],
+              ],
             ],
           ),
         ),
@@ -210,6 +251,7 @@ class _ChatPageState extends State<ChatPage> {
   bool _suggestionsLoaded = false;
   ({String id, String text})? _pending;
   String? _sendError;
+  String? _recentMessage;
 
   String get _path => '/chats/${widget.chatId}';
   bool get _blind => _chat?['mode'] == 'BLIND';
@@ -261,6 +303,8 @@ class _ChatPageState extends State<ChatPage> {
       };
       final hasOld = newest.isNotEmpty && merged.length > newest.length;
       final changed = _messages.length != merged.length;
+      final previousLast = _messages.lastOrNull?['id'];
+      final animateArrival = changed && _chat != null;
       setState(() {
         _chat = chat;
         _error = null;
@@ -270,6 +314,9 @@ class _ChatPageState extends State<ChatPage> {
               a['id'] as String,
             ).compareTo(int.parse(b['id'] as String)),
           );
+        if (animateArrival && previousLast != _messages.lastOrNull?['id']) {
+          _recentMessage = _messages.lastOrNull?['id'] as String?;
+        }
         if (!hasOld) _hasMore = page['has_more'] == true;
         if (_blind) _requests = items(extra.first);
         if (!_suggestionsLoaded && !_closed) {
@@ -404,7 +451,44 @@ class _ChatPageState extends State<ChatPage> {
     final partner = _partner;
     return Scaffold(
       appBar: AppBar(
-        title: Text(partner?['name'] as String? ?? 'Чат'),
+        title: partner == null
+            ? const Text('Чат')
+            : Row(
+                children: [
+                  ClipOval(
+                    child: SizedBox.square(
+                      dimension: 37,
+                      child: Portrait(
+                        api: widget.api,
+                        person: partner,
+                        blind: _blind,
+                        compact: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          partner['name'] as String,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        if (_blind)
+                          Text(
+                            'Blind Chemistry',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: theme.colorScheme.primary,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
         actions: [
           if (!_closed && partner != null)
             PopupMenuButton<String>(
@@ -425,108 +509,118 @@ class _ChatPageState extends State<ChatPage> {
             ),
         ],
       ),
-      body: SafeArea(
-        top: false,
-        child: PageWidth(
-          width: 800,
-          padding: 16,
-          child: _chat == null
-              ? Center(
-                  child: _error == null
-                      ? const CircularProgressIndicator(
-                          semanticsLabel: 'Загрузка чата',
-                        )
-                      : StatusPanel(
-                          icon: Icons.cloud_off,
-                          title: 'Чат недоступен',
-                          description: _error.toString(),
-                          action: FilledButton(
-                            onPressed: _sync,
-                            child: const Text('Повторить'),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (_chat != null) const ChatSky(),
+          SafeArea(
+            top: false,
+            child: PageWidth(
+              width: 800,
+              padding: 16,
+              child: _chat == null
+                  ? Center(
+                      child: _error == null
+                          ? const CircularProgressIndicator(
+                              semanticsLabel: 'Загрузка чата',
+                            )
+                          : StatusPanel(
+                              icon: Icons.cloud_off,
+                              title: 'Чат недоступен',
+                              description: _error.toString(),
+                              action: FilledButton(
+                                onPressed: _sync,
+                                child: const Text('Повторить'),
+                              ),
+                            ),
+                    )
+                  : Column(
+                      children: [
+                        if (_error != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Text(
+                              'Связь с сервером прервана. Пробуем снова.',
+                              style: TextStyle(color: theme.colorScheme.error),
+                            ),
                           ),
-                        ),
-                )
-              : Column(
-                  children: [
-                    if (_error != null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(
-                          'Связь с сервером прервана. Пробуем снова.',
-                          style: TextStyle(color: theme.colorScheme.error),
-                        ),
-                      ),
-                    Expanded(
-                      child: ListView(
-                        controller: _scroll,
-                        padding: const EdgeInsets.only(top: 12, bottom: 10),
-                        children: [
-                          if (_blind)
-                            _PhotoPanel(
-                              api: widget.api,
-                              chatId: widget.chatId,
-                              partner: partner!,
-                              requests: _requests,
-                              closed: _closed,
-                              busy: _acting,
-                              onRequest: () => _chatAction('photo'),
-                              onDecision: _decide,
-                            ),
-                          if (_hasMore)
-                            Center(
-                              child: TextButton(
-                                onPressed: _loadingOlder ? null : _older,
-                                child: const Text(
-                                  'Загрузить предыдущие сообщения',
+                        Expanded(
+                          child: ListView(
+                            controller: _scroll,
+                            padding: const EdgeInsets.only(top: 12, bottom: 10),
+                            children: [
+                              if (_blind)
+                                _PhotoPanel(
+                                  api: widget.api,
+                                  chatId: widget.chatId,
+                                  partner: partner!,
+                                  requests: _requests,
+                                  closed: _closed,
+                                  busy: _acting,
+                                  onRequest: () => _chatAction('photo'),
+                                  onDecision: _decide,
                                 ),
-                              ),
-                            ),
-                          if (_messages.isEmpty)
-                            const Padding(
-                              padding: EdgeInsets.all(18),
-                              child: Text(
-                                'Вы понравились друг другу. Поздоровайтесь!',
-                                textAlign: TextAlign.center,
-                              ),
-                            ),
-                          if (!_closed && _messages.isEmpty)
-                            for (final suggestion in _suggestions)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: OutlinedButton(
-                                  onPressed: _sending
-                                      ? null
-                                      : () => _useSuggestion(suggestion),
-                                  style: OutlinedButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
+                              if (_hasMore)
+                                Center(
+                                  child: TextButton(
+                                    onPressed: _loadingOlder ? null : _older,
+                                    child: const Text(
+                                      'Загрузить предыдущие сообщения',
                                     ),
                                   ),
-                                  child: Row(
-                                    children: [
-                                      const Icon(Icons.auto_awesome, size: 15),
-                                      const SizedBox(width: 8),
-                                      Expanded(child: Text(suggestion)),
-                                    ],
-                                  ),
                                 ),
-                              ),
-                          for (final message in _messages)
-                            _bubble(context, message),
-                        ],
-                      ),
+                              if (_messages.isEmpty)
+                                const StatusPanel(
+                                  icon: Icons.auto_awesome_outlined,
+                                  title: 'Время сказать «привет»',
+                                  description:
+                                      'Вы понравились друг другу. Начните разговор.',
+                                ),
+                              if (!_closed && _messages.isEmpty)
+                                for (final suggestion in _suggestions)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 8),
+                                    child: OutlinedButton(
+                                      onPressed: _sending
+                                          ? null
+                                          : () => _useSuggestion(suggestion),
+                                      style: OutlinedButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 8,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          const Icon(
+                                            Icons.auto_awesome,
+                                            size: 15,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(child: Text(suggestion)),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                              for (final message in _messages)
+                                _bubble(context, message),
+                            ],
+                          ),
+                        ),
+                        if (_closed)
+                          const Padding(
+                            padding: EdgeInsets.all(12),
+                            child: Text(
+                              'Чат закрыт. История доступна для чтения.',
+                            ),
+                          )
+                        else
+                          _composer(context),
+                      ],
                     ),
-                    if (_closed)
-                      const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: Text('Чат закрыт. История доступна для чтения.'),
-                      )
-                    else
-                      _composer(context),
-                  ],
-                ),
-        ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -537,7 +631,7 @@ class _ChatPageState extends State<ChatPage> {
     final at = DateTime.parse(message['sent_at'] as String).toLocal();
     final time =
         '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
-    return Align(
+    final bubble = Align(
       alignment: sent ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
         constraints: const BoxConstraints(maxWidth: 410),
@@ -549,7 +643,12 @@ class _ChatPageState extends State<ChatPage> {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
           color: sent ? colors.primary : colors.surface,
-          borderRadius: BorderRadius.circular(17),
+          borderRadius: BorderRadius.only(
+            topLeft: const Radius.circular(19),
+            topRight: const Radius.circular(19),
+            bottomLeft: Radius.circular(sent ? 19 : 6),
+            bottomRight: Radius.circular(sent ? 6 : 19),
+          ),
           border: sent ? null : Border.all(color: colors.outlineVariant),
         ),
         child: Column(
@@ -585,6 +684,24 @@ class _ChatPageState extends State<ChatPage> {
               ],
             ),
           ],
+        ),
+      ),
+    );
+    final id = message['id'] as String;
+    if (id != _recentMessage || MediaQuery.disableAnimationsOf(context)) {
+      return KeyedSubtree(key: ValueKey(id), child: bubble);
+    }
+    return TweenAnimationBuilder<double>(
+      key: ValueKey(id),
+      tween: Tween(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      child: bubble,
+      builder: (context, progress, child) => Opacity(
+        opacity: progress,
+        child: Transform.translate(
+          offset: Offset(0, 8 * (1 - progress)),
+          child: child,
         ),
       ),
     );
