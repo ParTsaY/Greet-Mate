@@ -16,15 +16,22 @@
 <body>
   <script>
     let orbitModule;
-    window.greetMateOrbitBurst = (...bounds) => {
+    function prepareMotion() {
+      return orbitModule ??= import('./orbit-motion.js').catch(() => { orbitModule = undefined; });
+    }
+    // Parse the animation module outside the first match transition.
+    window.addEventListener('flutter-first-frame', () => {
+      if (navigator.connection?.saveData || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      if (window.requestIdleCallback) requestIdleCallback(prepareMotion, {timeout: 2500});
+      else setTimeout(prepareMotion, 1200);
+    }, {once:true});
+    window.greetMateOrbitBurst = (x,y,w,[h,color]) => {
       if (matchMedia('(prefers-reduced-motion: reduce)').matches) return null;
+      const start = performance.now();
       let active = true;
       let stop;
-      orbitModule ??= import('./orbit-motion.js').catch(() => {
-        orbitModule = undefined;
-      });
-      orbitModule.then(module => {
-        if (active && module) stop = module.playOrbit(...bounds);
+      prepareMotion().then(module => {
+        if (active && module && performance.now() - start < 100) stop = module.playOrbit(x,y,w,h,color);
       }).catch(() => {});
       return () => {
         active = false;

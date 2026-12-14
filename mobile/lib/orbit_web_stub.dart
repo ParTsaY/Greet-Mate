@@ -3,4 +3,5 @@ void Function()? playWebOrbit(
   double y,
   double width,
   double height,
+  int color,
 ) => null;

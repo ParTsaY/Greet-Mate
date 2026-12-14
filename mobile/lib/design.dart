@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
+import 'appearance.dart';
 
 import 'api.dart';
 import 'orbit.dart';
@@ -10,43 +11,102 @@ const ink = Color(0xff201633);
 const pale = Color(0xfffaf6ff);
 const lavender = Color(0xffe9dfff);
 
+ButtonStyle navigationTabStyle(ColorScheme colors, {required bool selected}) {
+  final foreground = selected ? colors.onPrimaryContainer : colors.onSurface;
+  return TextButton.styleFrom(
+    foregroundColor: foreground,
+    iconColor: foreground,
+    backgroundColor: selected ? colors.primaryContainer : null,
+    padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
+  );
+}
+
 ThemeData appTheme(Brightness brightness) {
   final dark = brightness == Brightness.dark;
-  final colors = ColorScheme.fromSeed(
-    seedColor: purple,
+  final bg = dark ? Colors.black : Colors.white;
+  final fg = dark ? Colors.white : Colors.black;
+  final seed = Color(appearance.seed);
+  final generated = ColorScheme.fromSeed(
+    seedColor: seed,
     brightness: brightness,
-    primary: dark ? const Color(0xffddbcff) : purple,
-    onPrimary: dark ? const Color(0xff26123a) : Colors.white,
-    primaryContainer: dark ? const Color(0xff41295b) : const Color(0xffead9ff),
-    onPrimaryContainer: dark
-        ? const Color(0xffeed9ff)
-        : const Color(0xff331452),
-    secondaryContainer: dark
-        ? const Color(0xff39264c)
-        : const Color(0xffebddfa),
-    surfaceContainerHigh: dark
-        ? const Color(0xff2d1e3d)
-        : const Color(0xfff0e5f9),
-    outlineVariant: dark ? const Color(0xff554065) : const Color(0xffdecce9),
-    surface: dark ? const Color(0xff22162e) : Colors.white,
-    onSurface: dark ? const Color(0xfff6efff) : ink,
+    dynamicSchemeVariant: DynamicSchemeVariant.vibrant,
   );
+  final colors = appearance.simple
+      ? ColorScheme.fromSeed(
+          seedColor: fg,
+          brightness: brightness,
+          dynamicSchemeVariant: DynamicSchemeVariant.monochrome,
+          contrastLevel: 1,
+          surface: bg,
+          onSurface: fg,
+          onSurfaceVariant: fg,
+          primary: fg,
+          onPrimary: bg,
+          outlineVariant: fg,
+          primaryContainer: fg,
+          onPrimaryContainer: bg,
+          secondaryContainer: fg,
+          onSecondaryContainer: bg,
+        )
+      : seed != purple
+      ? generated
+      : ColorScheme.fromSeed(
+          seedColor: purple,
+          brightness: brightness,
+          primary: dark ? const Color(0xffddbcff) : purple,
+          onPrimary: dark ? const Color(0xff26123a) : Colors.white,
+          primaryContainer: dark
+              ? const Color(0xff41295b)
+              : const Color(0xffead9ff),
+          onPrimaryContainer: dark
+              ? const Color(0xffeed9ff)
+              : const Color(0xff331452),
+          secondaryContainer: dark
+              ? const Color(0xff39264c)
+              : const Color(0xffebddfa),
+          surfaceContainerHigh: dark
+              ? const Color(0xff2d1e3d)
+              : const Color(0xfff0e5f9),
+          outlineVariant: dark
+              ? const Color(0xff554065)
+              : const Color(0xffdecce9),
+          surface: dark ? const Color(0xff22162e) : Colors.white,
+          onSurface: dark ? const Color(0xfff6efff) : ink,
+        );
+
+  final background = appearance.simple
+      ? bg
+      : Color.alphaBlend(
+          seed.withValues(alpha: dark ? 0.13 : .045),
+          dark ? const Color(0xff0a0910) : Colors.white,
+        );
   final base = ThemeData(
     useMaterial3: true,
     fontFamily: 'Manrope',
     colorScheme: colors,
-    scaffoldBackgroundColor: dark ? const Color(0xff140c1f) : pale,
+    scaffoldBackgroundColor: background,
     appBarTheme: AppBarTheme(
-      backgroundColor: dark ? const Color(0xff140c1f) : pale,
+      backgroundColor: background,
       scrolledUnderElevation: 0,
     ),
     navigationBarTheme: NavigationBarThemeData(
-      height: 66,
+      height: appearance.simple ? 80 : 66,
       backgroundColor: colors.surface,
       elevation: 0,
       indicatorColor: colors.primaryContainer,
-      labelTextStyle: const WidgetStatePropertyAll(
-        TextStyle(fontWeight: FontWeight.w800, fontSize: 12),
+      iconTheme: WidgetStateProperty.resolveWith(
+        (states) => IconThemeData(
+          color: states.contains(WidgetState.selected)
+              ? colors.onPrimaryContainer
+              : colors.onSurface,
+        ),
+      ),
+      labelTextStyle: WidgetStatePropertyAll(
+        TextStyle(
+          color: colors.onSurface,
+          fontWeight: FontWeight.w800,
+          fontSize: 12,
+        ),
       ),
     ),
     snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
@@ -70,7 +130,7 @@ ThemeData appTheme(Brightness brightness) {
   return base.copyWith(
     textTheme: base.textTheme.copyWith(
       displaySmall: TextStyle(
-        fontFamily: 'Unbounded',
+        fontFamily: appearance.simple ? 'Manrope' : 'Unbounded',
         color: colors.onSurface,
         fontSize: 38,
         height: 1.16,
@@ -78,7 +138,7 @@ ThemeData appTheme(Brightness brightness) {
         letterSpacing: -1.7,
       ),
       headlineMedium: TextStyle(
-        fontFamily: 'Unbounded',
+        fontFamily: appearance.simple ? 'Manrope' : 'Unbounded',
         color: colors.onSurface,
         fontSize: 27,
         height: 1.12,
@@ -140,7 +200,7 @@ class Wordmark extends StatelessWidget {
         Text(
           'greet & mate',
           style: Theme.of(context).textTheme.titleLarge!.copyWith(
-            fontFamily: 'Unbounded',
+            fontFamily: appearance.simple ? 'Manrope' : 'Unbounded',
             fontSize: 17,
             fontWeight: FontWeight.w800,
             letterSpacing: -.45,
@@ -264,12 +324,16 @@ class Portrait extends StatefulWidget {
     this.blind = false,
     this.chatId,
     this.compact = false,
+    this.prepared,
+    this.managed = false,
   });
   final Api api;
   final Json person;
   final bool blind;
   final String? chatId;
   final bool compact;
+  final Uint8List? prepared;
+  final bool managed;
 
   @override
   State<Portrait> createState() => _PortraitState();
@@ -297,7 +361,11 @@ class _PortraitState extends State<Portrait> {
   }
 
   void _load() {
-    _image = _photoId == null || (widget.blind && widget.chatId == null)
+    _image =
+        widget.managed ||
+            widget.prepared != null ||
+            _photoId == null ||
+            (widget.blind && widget.chatId == null)
         ? null
         : widget.api.photo(
             _photoId!,
@@ -309,8 +377,9 @@ class _PortraitState extends State<Portrait> {
   @override
   Widget build(BuildContext context) {
     final hidden = widget.blind;
+    final scheme = Theme.of(context).colorScheme;
     final (start, end) = hidden
-        ? (const Color(0xff6035a9), const Color(0xff26113f))
+        ? (scheme.primaryContainer, scheme.surface)
         : avatarColors[widget.person['avatar']] ?? avatarColors['iris']!;
     final placeholder = DecoratedBox(
       decoration: BoxDecoration(
@@ -328,12 +397,16 @@ class _PortraitState extends State<Portrait> {
           Center(
             child: hidden
                 ? (widget.compact
-                      ? const Icon(
+                      ? Icon(
                           Icons.blur_on_rounded,
-                          color: Color(0xffe9dfff),
+                          color: scheme.primary,
                           size: 23,
                         )
-                      : const SignalDial(color: Color(0xffdfbcff), size: 207))
+                      : Icon(
+                          Icons.blur_on_rounded,
+                          color: scheme.primary,
+                          size: 90,
+                        ))
                 : Text(
                     _initial(widget.person['name'] as String? ?? ''),
                     style: TextStyle(
@@ -346,6 +419,14 @@ class _PortraitState extends State<Portrait> {
         ],
       ),
     );
+    if (widget.prepared != null && !hidden) {
+      return Image.memory(
+        widget.prepared!,
+        fit: BoxFit.cover,
+        excludeFromSemantics: true,
+      );
+    }
+    if (_image == null) return placeholder;
     return FutureBuilder<Uint8List>(
       future: _image,
       builder: (_, snapshot) =>

@@ -2,8 +2,17 @@ import 'dart:math' as math;
 import 'dart:ui' show PointMode;
 
 import 'package:material_ui/material_ui.dart';
+import 'appearance.dart';
 
 import 'orbit_web_stub.dart' if (dart.library.js_interop) 'orbit_web.dart';
+
+Path _heart(double w, double h) => Path()
+  ..moveTo(0, -h * .31)
+  ..cubicTo(-w * .26, -h * .76, -w * .72, -h * .31, -w * .36, h * .16)
+  ..cubicTo(-w * .24, h * .32, -w * .09, h * .42, 0, h * .5)
+  ..cubicTo(w * .09, h * .42, w * .24, h * .32, w * .36, h * .16)
+  ..cubicTo(w * .72, -h * .31, w * .26, -h * .76, 0, -h * .31)
+  ..close();
 
 /// Decorative geometry used across the app. It has no hit targets or semantics.
 class OrbitArt extends StatelessWidget {
@@ -19,14 +28,16 @@ class OrbitArt extends StatelessWidget {
   final bool background;
 
   @override
-  Widget build(BuildContext context) => IgnorePointer(
-    child: RepaintBoundary(
-      child: CustomPaint(
-        painter: _OrbitPainter(color, progress, background),
-        size: Size.infinite,
-      ),
-    ),
-  );
+  Widget build(BuildContext context) => appearance.simple
+      ? const SizedBox.shrink()
+      : IgnorePointer(
+          child: RepaintBoundary(
+            child: CustomPaint(
+              painter: _OrbitPainter(color, progress, background),
+              size: Size.infinite,
+            ),
+          ),
+        );
 }
 
 class _OrbitPainter extends CustomPainter {
@@ -39,53 +50,32 @@ class _OrbitPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
     final t = progress?.value ?? 1;
-    final center = background
-        ? Offset(size.width * .74, size.height * .43)
-        : size.center(Offset.zero);
-    canvas.save();
-    canvas.clipRect(Offset.zero & size);
-    canvas.translate(center.dx, center.dy);
-    final radius = size.width * (background ? .54 : .45);
-    final verticalRadius = size.shortestSide * (background ? .24 : .22);
-    final glow = Paint()
+    final w = math.min(size.width * .94, size.height * 1.72);
+    final h = math.min(size.height * .91, w * .92);
+    canvas.translate(size.width * (background ? 0.71 : .5), size.height * .5);
+    canvas.scale(.78 + .22 * t);
+    final heart = _heart(w, h);
+    final paint = Paint()
       ..shader = RadialGradient(
         colors: [
-          color.withValues(alpha: background ? .13 : .21),
-          Colors.transparent,
+          color.withValues(alpha: background ? 0.09 : .26),
+          color.withValues(alpha: 0),
         ],
-      ).createShader(Rect.fromCircle(center: Offset.zero, radius: radius));
-    canvas.drawCircle(Offset.zero, radius, glow);
-
-    const angles = [-.52, .31, -.91];
-    for (var i = 0; i < angles.length; i++) {
-      final ellipse = Rect.fromCenter(
-        center: Offset.zero,
-        width: radius * 2 * (.82 + .18 * t),
-        height: verticalRadius * (2 - i * .15),
+      ).createShader(Rect.fromCenter(center: Offset.zero, width: w, height: h));
+    canvas.drawPath(heart, paint);
+    paint
+      ..shader = null
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.6;
+    for (var i = 0; i < 3; i++) {
+      paint.color = color.withValues(
+        alpha: (background ? 0.12 : .72) / (i + 1),
       );
-      canvas.save();
-      canvas.rotate(angles[i] + (1 - t) * .28);
-      final stroke = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1
-        ..color = color.withValues(
-          alpha: (background ? .18 : .46) * (.55 + .45 * t),
-        );
-      canvas.drawOval(ellipse, stroke);
-      final angle = i * 2.4 + t * 1.65;
-      final point = Offset(
-        ellipse.width / 2 * math.cos(angle),
-        ellipse.height / 2 * math.sin(angle),
-      );
-      canvas.drawCircle(
-        point,
-        i == 0 ? 3 : 1.8,
-        Paint()..color = color.withValues(alpha: background ? .7 : .95),
-      );
-      canvas.restore();
+      canvas.drawPath(heart, paint);
+      canvas.scale(.92);
     }
-    canvas.restore();
   }
 
   @override
@@ -269,7 +259,7 @@ class OrbitBackdrop extends StatelessWidget {
               radius: 1.12,
               colors: [
                 Color.alphaBlend(
-                  colors.primary.withValues(alpha: .13),
+                  colors.primary.withValues(alpha: appearance.simple ? 0 : .13),
                   theme.scaffoldBackgroundColor,
                 ),
                 theme.scaffoldBackgroundColor,
@@ -305,10 +295,10 @@ class _MatchOrbitState extends State<MatchOrbit>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 760),
+    duration: const Duration(milliseconds: 940),
   );
   late final Animation<double> _arrival = _controller.drive(
-    CurveTween(curve: Curves.easeOutCubic),
+    CurveTween(curve: const Interval(.12, .93, curve: Curves.easeInOutSine)),
   );
   void Function()? _stopWebOrbit;
   bool _started = false;
@@ -322,20 +312,32 @@ class _MatchOrbitState extends State<MatchOrbit>
       _started = true;
     } else if (!_started) {
       _started = true;
-      _controller.forward();
+      // Start after layout so a slow initial paint cannot consume the entrance.
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || MediaQuery.disableAnimationsOf(context)) return;
-        final box = context.findRenderObject();
-        if (box is! RenderBox || !box.hasSize) return;
-        final origin = box.localToGlobal(Offset.zero);
-        _stopWebOrbit = playWebOrbit(
-          origin.dx,
-          origin.dy,
-          box.size.width,
-          box.size.height,
-        );
+        _controller.addListener(_burstWhenReady);
+        _controller.forward();
       });
     }
+  }
+
+  void _burstWhenReady() {
+    if (_controller.value < .53) return;
+    _controller.removeListener(_burstWhenReady);
+    if (_controller.value > .82 || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    if (!mounted || MediaQuery.disableAnimationsOf(context)) return;
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return;
+    final origin = box.localToGlobal(Offset.zero);
+    _stopWebOrbit = playWebOrbit(
+      origin.dx,
+      origin.dy,
+      box.size.width,
+      box.size.height,
+      Theme.of(context).colorScheme.primary.toARGB32(),
+    );
   }
 
   @override
@@ -347,17 +349,20 @@ class _MatchOrbitState extends State<MatchOrbit>
 
   @override
   Widget build(BuildContext context) {
-    const glow = Color(0xffdfbcff);
+    final glow = Theme.of(context).colorScheme.primary;
     return SizedBox(
       height: 184,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          OrbitArt(color: glow, progress: _arrival),
+          ScaleTransition(
+            scale: Tween(begin: .78, end: 1.0).animate(_arrival),
+            child: OrbitArt(color: glow),
+          ),
           AnimatedBuilder(
             animation: _arrival,
             builder: (context, _) {
-              final offset = (1 - _arrival.value) * 55;
+              final offset = (1 - _arrival.value) * 34;
               return Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
@@ -365,7 +370,7 @@ class _MatchOrbitState extends State<MatchOrbit>
                     offset: Offset(-offset, 0),
                     child: Transform.rotate(
                       angle: -.11 * _arrival.value,
-                      child: widget.left,
+                      child: RepaintBoundary(child: widget.left),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -373,25 +378,25 @@ class _MatchOrbitState extends State<MatchOrbit>
                     offset: Offset(offset, 0),
                     child: Transform.rotate(
                       angle: .11 * _arrival.value,
-                      child: widget.right,
+                      child: RepaintBoundary(child: widget.right),
                     ),
                   ),
                 ],
               );
             },
           ),
-          const Center(
+          Center(
             child: DecoratedBox(
               decoration: BoxDecoration(
-                color: Color(0xff452864),
+                color: Theme.of(context).colorScheme.onPrimary,
                 shape: BoxShape.circle,
                 boxShadow: [
-                  BoxShadow(color: Color(0x99cc8aff), blurRadius: 23),
+                  BoxShadow(color: glow.withValues(alpha: .55), blurRadius: 23),
                 ],
               ),
               child: Padding(
-                padding: EdgeInsets.all(9),
-                child: Icon(Icons.auto_awesome_rounded, color: glow, size: 23),
+                padding: const EdgeInsets.all(9),
+                child: Icon(Icons.favorite_rounded, color: glow, size: 23),
               ),
             ),
           ),
@@ -451,32 +456,37 @@ class _ChatSkyPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
     final unit = math.min(size.shortestSide, 520.0);
+    if (_unit != unit) {
+      _unit = unit;
+      _path = _heart(unit, unit * .87);
+      final metric = _path.computeMetrics().first;
+      _samples = List.generate(
+        160,
+        (i) => metric.getTangentForOffset(metric.length * i / 160)!.position,
+      );
+    }
     final ink = Paint();
-    final turn = phase.value * 2 * math.pi;
     canvas.translate(size.width / 2, size.height * .48);
     for (var i = 0; i < 3; i++) {
-      canvas.save();
-      canvas.rotate(-1.14 + i * .72);
-      final orbit = Rect.fromCenter(
-        center: Offset.zero,
-        width: unit * 1.32,
-        height: unit * (.49 + .08 * i),
-      );
       ink
         ..style = PaintingStyle.stroke
-        ..strokeWidth = .85
-        ..color = color.withValues(alpha: .16);
-      canvas.drawOval(orbit, ink);
+        ..strokeWidth = 1.15
+        ..color = color.withValues(alpha: .24 - i * .055);
+      canvas.drawPath(_path, ink);
       final direction = i == 1 ? -2 : 1;
-      final angle = turn * direction + i * 2.2 + .75;
       ink.style = PaintingStyle.fill;
       for (var j = 0; j < 10; j++) {
-        final a = angle - direction.sign * j * .055;
-        final point = Offset(
-          orbit.right * math.cos(a),
-          orbit.bottom * math.sin(a),
-        );
+        final t =
+            (phase.value * direction + i * .32 - direction.sign * j * .008) % 1;
+        final index = t * _samples.length;
+        final base = index.floor();
+        final point = Offset.lerp(
+          _samples[base],
+          _samples[(base + 1) % _samples.length],
+          index - base,
+        )!;
         if (j == 0) {
           ink.color = color.withValues(alpha: .12);
           canvas.drawCircle(point, 8, ink);
@@ -484,9 +494,13 @@ class _ChatSkyPainter extends CustomPainter {
         ink.color = color.withValues(alpha: .72 - j * .075);
         canvas.drawCircle(point, j == 0 ? 2.8 : 1.6 - j * .12, ink);
       }
-      canvas.restore();
+      canvas.scale(.88);
     }
   }
+
+  double _unit = 0;
+  late Path _path;
+  late List<Offset> _samples;
 
   @override
   bool shouldRepaint(_ChatSkyPainter old) =>
