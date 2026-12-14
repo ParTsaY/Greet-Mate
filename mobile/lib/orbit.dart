@@ -400,3 +400,95 @@ class _MatchOrbitState extends State<MatchOrbit>
     );
   }
 }
+
+/// Separate paint layer so message layout and scrolling stay independent.
+class ChatSky extends StatefulWidget {
+  const ChatSky({super.key});
+
+  @override
+  State<ChatSky> createState() => _ChatSkyState();
+}
+
+class _ChatSkyState extends State<ChatSky> with SingleTickerProviderStateMixin {
+  late final _phase = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 36),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context) ||
+        !TickerMode.valuesOf(context).enabled) {
+      _phase.stop();
+    } else if (!_phase.isAnimating) {
+      _phase.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _phase.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: RepaintBoundary(
+      child: CustomPaint(
+        painter: _ChatSkyPainter(_phase, Theme.of(context).colorScheme.primary),
+        willChange: _phase.isAnimating,
+      ),
+    ),
+  );
+}
+
+class _ChatSkyPainter extends CustomPainter {
+  _ChatSkyPainter(this.phase, this.color) : super(repaint: phase);
+
+  final Animation<double> phase;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final unit = math.min(size.shortestSide, 520.0);
+    final ink = Paint();
+    final turn = phase.value * 2 * math.pi;
+    canvas.translate(size.width / 2, size.height * .48);
+    for (var i = 0; i < 3; i++) {
+      canvas.save();
+      canvas.rotate(-1.14 + i * .72);
+      final orbit = Rect.fromCenter(
+        center: Offset.zero,
+        width: unit * 1.32,
+        height: unit * (.49 + .08 * i),
+      );
+      ink
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = .85
+        ..color = color.withValues(alpha: .16);
+      canvas.drawOval(orbit, ink);
+      final direction = i == 1 ? -2 : 1;
+      final angle = turn * direction + i * 2.2 + .75;
+      ink.style = PaintingStyle.fill;
+      for (var j = 0; j < 10; j++) {
+        final a = angle - direction.sign * j * .055;
+        final point = Offset(
+          orbit.right * math.cos(a),
+          orbit.bottom * math.sin(a),
+        );
+        if (j == 0) {
+          ink.color = color.withValues(alpha: .12);
+          canvas.drawCircle(point, 8, ink);
+        }
+        ink.color = color.withValues(alpha: .72 - j * .075);
+        canvas.drawCircle(point, j == 0 ? 2.8 : 1.6 - j * .12, ink);
+      }
+      canvas.restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ChatSkyPainter old) =>
+      old.phase != phase || old.color != color;
+}

@@ -509,107 +509,118 @@ class _ChatPageState extends State<ChatPage> {
             ),
         ],
       ),
-      body: SafeArea(
-        top: false,
-        child: PageWidth(
-          width: 800,
-          padding: 16,
-          child: _chat == null
-              ? Center(
-                  child: _error == null
-                      ? const CircularProgressIndicator(
-                          semanticsLabel: 'Загрузка чата',
-                        )
-                      : StatusPanel(
-                          icon: Icons.cloud_off,
-                          title: 'Чат недоступен',
-                          description: _error.toString(),
-                          action: FilledButton(
-                            onPressed: _sync,
-                            child: const Text('Повторить'),
-                          ),
-                        ),
-                )
-              : Column(
-                  children: [
-                    if (_error != null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(
-                          'Связь с сервером прервана. Пробуем снова.',
-                          style: TextStyle(color: theme.colorScheme.error),
-                        ),
-                      ),
-                    Expanded(
-                      child: ListView(
-                        controller: _scroll,
-                        padding: const EdgeInsets.only(top: 12, bottom: 10),
-                        children: [
-                          if (_blind)
-                            _PhotoPanel(
-                              api: widget.api,
-                              chatId: widget.chatId,
-                              partner: partner!,
-                              requests: _requests,
-                              closed: _closed,
-                              busy: _acting,
-                              onRequest: () => _chatAction('photo'),
-                              onDecision: _decide,
-                            ),
-                          if (_hasMore)
-                            Center(
-                              child: TextButton(
-                                onPressed: _loadingOlder ? null : _older,
-                                child: const Text(
-                                  'Загрузить предыдущие сообщения',
-                                ),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (_chat != null) const ChatSky(),
+          SafeArea(
+            top: false,
+            child: PageWidth(
+              width: 800,
+              padding: 16,
+              child: _chat == null
+                  ? Center(
+                      child: _error == null
+                          ? const CircularProgressIndicator(
+                              semanticsLabel: 'Загрузка чата',
+                            )
+                          : StatusPanel(
+                              icon: Icons.cloud_off,
+                              title: 'Чат недоступен',
+                              description: _error.toString(),
+                              action: FilledButton(
+                                onPressed: _sync,
+                                child: const Text('Повторить'),
                               ),
                             ),
-                          if (_messages.isEmpty)
-                            const StatusPanel(
-                              icon: Icons.auto_awesome_outlined,
-                              title: 'Время сказать «привет»',
-                              description:
-                                  'Вы понравились друг другу. Начните разговор.',
+                    )
+                  : Column(
+                      children: [
+                        if (_error != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Text(
+                              'Связь с сервером прервана. Пробуем снова.',
+                              style: TextStyle(color: theme.colorScheme.error),
                             ),
-                          if (!_closed && _messages.isEmpty)
-                            for (final suggestion in _suggestions)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: OutlinedButton(
-                                  onPressed: _sending
-                                      ? null
-                                      : () => _useSuggestion(suggestion),
-                                  style: OutlinedButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
+                          ),
+                        Expanded(
+                          child: ListView(
+                            controller: _scroll,
+                            padding: const EdgeInsets.only(top: 12, bottom: 10),
+                            children: [
+                              if (_blind)
+                                _PhotoPanel(
+                                  api: widget.api,
+                                  chatId: widget.chatId,
+                                  partner: partner!,
+                                  requests: _requests,
+                                  closed: _closed,
+                                  busy: _acting,
+                                  onRequest: () => _chatAction('photo'),
+                                  onDecision: _decide,
+                                ),
+                              if (_hasMore)
+                                Center(
+                                  child: TextButton(
+                                    onPressed: _loadingOlder ? null : _older,
+                                    child: const Text(
+                                      'Загрузить предыдущие сообщения',
                                     ),
                                   ),
-                                  child: Row(
-                                    children: [
-                                      const Icon(Icons.auto_awesome, size: 15),
-                                      const SizedBox(width: 8),
-                                      Expanded(child: Text(suggestion)),
-                                    ],
-                                  ),
                                 ),
-                              ),
-                          for (final message in _messages)
-                            _bubble(context, message),
-                        ],
-                      ),
+                              if (_messages.isEmpty)
+                                const StatusPanel(
+                                  icon: Icons.auto_awesome_outlined,
+                                  title: 'Время сказать «привет»',
+                                  description:
+                                      'Вы понравились друг другу. Начните разговор.',
+                                ),
+                              if (!_closed && _messages.isEmpty)
+                                for (final suggestion in _suggestions)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 8),
+                                    child: OutlinedButton(
+                                      onPressed: _sending
+                                          ? null
+                                          : () => _useSuggestion(suggestion),
+                                      style: OutlinedButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 8,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          const Icon(
+                                            Icons.auto_awesome,
+                                            size: 15,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(child: Text(suggestion)),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                              for (final message in _messages)
+                                _bubble(context, message),
+                            ],
+                          ),
+                        ),
+                        if (_closed)
+                          const Padding(
+                            padding: EdgeInsets.all(12),
+                            child: Text(
+                              'Чат закрыт. История доступна для чтения.',
+                            ),
+                          )
+                        else
+                          _composer(context),
+                      ],
                     ),
-                    if (_closed)
-                      const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: Text('Чат закрыт. История доступна для чтения.'),
-                      )
-                    else
-                      _composer(context),
-                  ],
-                ),
-        ),
+            ),
+          ),
+        ],
       ),
     );
   }
