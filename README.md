@@ -6,11 +6,23 @@
 
 ## Как запустить
 
-Понадобятся Python 3.11+, PostgreSQL 17 и Flutter 3.50.1 с поддержкой web. Выполняйте команды в PowerShell из корня репозитория.
+Понадобятся Python 3.11+, PostgreSQL 17 и Flutter 3.50.1 с поддержкой web. Выполняйте команды из корня репозитория.
 
 ### 1. Подключить PostgreSQL
 
-Для локальной разработки с Docker Desktop запустите базу из `compose.yaml`. Придумайте пароль при первом запуске и используйте его в следующих сеансах PowerShell.
+Для локальной разработки с Docker Compose запустите базу из `compose.yaml`. Придумайте пароль при первом запуске и используйте его в следующих сеансах терминала.
+
+**Linux (Bash)**
+
+```bash
+read -rsp "Пароль PostgreSQL: " PGPASSWORD
+printf '\n'
+export PGPASSWORD
+export DATABASE_URL="postgresql://greet@127.0.0.1:${GREET_PG_PORT:-5432}/greet_mate"
+docker compose up -d --wait db
+```
+
+**Windows (PowerShell)**
 
 ```powershell
 $env:PGPASSWORD = [System.Net.NetworkCredential]::new("", (Read-Host "Пароль PostgreSQL" -AsSecureString)).Password
@@ -18,22 +30,37 @@ $env:DATABASE_URL = "postgresql://greet@127.0.0.1:5432/greet_mate"
 docker compose up -d --wait db
 ```
 
-Данные сохраняются в томе `greet_pgdata`. Команда `docker compose stop db` останавливает базу. Если порт 5432 занят, задайте `$env:GREET_PG_PORT = "5433"` и укажите тот же порт в `DATABASE_URL`.
+Данные сохраняются в томе `greet_pgdata`. Команда `docker compose stop db` останавливает базу. Если порт 5432 занят, перед запуском задайте `export GREET_PG_PORT=5433` в Bash или `$env:GREET_PG_PORT = "5433"` в PowerShell. В PowerShell укажите тот же порт в `DATABASE_URL`.
 
 Для уже установленного PostgreSQL создайте отдельную базу UTF-8. Укажите её адрес в `DATABASE_URL` и пароль в `PGPASSWORD`. У пользователя базы должны быть права создавать таблицы, представления и функции в текущей схеме. В Linux и macOS задавайте переменные через `export`.
 
 ### 2. Установить зависимости
+
+**Linux (Bash)**
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r backend/requirements.txt
+```
+
+**Windows (PowerShell)**
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
 ```
 
-В Linux и macOS используйте `.venv/bin/python` вместо `.\.venv\Scripts\python.exe` и `cd` вместо `Set-Location`.
-
 ### 3. Перенести старую базу SQLite, если нужны её данные
 
 При первом запуске с чистой базой переходите к шагу 4. Для переноса остановите старый сервер, сохраните резервную копию SQLite и выберите **пустую** базу PostgreSQL в `DATABASE_URL`. Выполните импорт до запуска нового API.
+
+**Linux (Bash)**
+
+```bash
+.venv/bin/python -m backend.import_sqlite ./data/greet.sqlite3
+```
+
+**Windows (PowerShell)**
 
 ```powershell
 .\.venv\Scripts\python.exe -m backend.import_sqlite .\data\greet.sqlite3
@@ -46,6 +73,20 @@ python -m venv .venv
 ### 4. Запустить приложение
 
 При наличии готового каталога `mobile/build/web` пропустите команды сборки Flutter.
+
+**Linux (Bash)**
+
+```bash
+(
+  cd mobile &&
+  flutter pub get &&
+  flutter build web --no-web-resources-cdn
+)
+export GREET_MAIL_MODE=console
+.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+**Windows (PowerShell)**
 
 ```powershell
 Set-Location mobile
@@ -72,7 +113,33 @@ flutter run
 
 Эмулятор использует `http://10.0.2.2:8000` для доступа к серверу на компьютере. Для физического устройства с ADB выполните `adb reverse tcp:8000 tcp:8000` и запустите `flutter run --dart-define=API_BASE_URL=http://127.0.0.1:8000`. HTTP включён в debug-манифесте для локального запуска. Минимальная версия Android — 10 (API 29).
 
-## Что показать на демо
+## База для живого показа
+
+После запуска PostgreSQL и установки зависимостей создайте отдельную базу для демонстрации. Выполняйте команды из корня репозитория в том же терминале, где задан `PGPASSWORD`.
+
+**Linux (Bash)**
+
+```bash
+docker compose exec db createdb -U greet greet_mate_demo
+export DATABASE_URL="postgresql://greet@127.0.0.1:${GREET_PG_PORT:-5432}/greet_mate_demo"
+.venv/bin/python -m backend.seed_demo
+```
+
+**Windows (PowerShell)**
+
+```powershell
+docker compose exec db createdb -U greet greet_mate_demo
+$env:DATABASE_URL = "postgresql://greet@127.0.0.1:5432/greet_mate_demo"
+.\.venv\Scripts\python.exe -m backend.seed_demo
+```
+
+Если вы используете существующий сервер PostgreSQL, создайте на нём отдельную базу и укажите её адрес. При повторном запуске пропустите команду создания базы.
+
+Скрипт применяет миграции и создаёт восемь подтверждённых аккаунтов. Сохраните общий пароль из вывода первого запуска. Следующий запуск сохраняет аккаунты, пароли и изменения с репетиции. Для свежего сценария создайте новую базу. Первичное наполнение требует базы без обычных аккаунтов.
+
+Запустите приложение с тем же `DATABASE_URL` и войдите как `artem.greet-demo@example.org`. В обычной ленте первой будет Аня с тремя общими интересами. Она уже поставила Артёму лайк, поэтому ответный лайк откроет новый чат. Её также можно показать через «Анкету дня» до ответного лайка. В «Мэтчах» уже есть обычная переписка с Денисом и два чата Blind Chemistry. У Леры фото скрыто и его можно запросить, у Саши просмотр уже разрешён. В аккаунте Артёма есть непрочитанные сообщения и уведомления. Для действий второго участника используйте его email из вывода скрипта и тот же пароль.
+
+## Что показать во встроенном демо
 
 1. Нажмите **Попробовать демо**. В ленте будут четыре синтетические анкеты. Поставьте лайк и откройте чат через **Сказать привет**. В каждой демо-переписке предусмотрен один автоматический ответ после первого сообщения.
 2. Переключитесь на **Blind Chemistry**. У карточек скрыты фотографии и аватары. Лайки и мэтчи учитываются отдельно по режимам.
@@ -98,6 +165,17 @@ flutter run
 
 Сначала запустите локальный PostgreSQL и задайте переменные из шага 1. Если окружение `.venv` уже создано по инструкции запуска, пропустите первую команду.
 
+**Linux (Bash)**
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r backend/requirements-dev.txt
+export GREET_TEST_DATABASE_URL="$DATABASE_URL"
+.venv/bin/python -m unittest discover -v
+```
+
+**Windows (PowerShell)**
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r backend/requirements-dev.txt
@@ -105,7 +183,7 @@ $env:GREET_TEST_DATABASE_URL = $env:DATABASE_URL
 .\.venv\Scripts\python.exe -m unittest discover -v
 ```
 
-В Linux и macOS используйте `.venv/bin/python` вместо `.\.venv\Scripts\python.exe`. Для запуска одного теста укажите его имя, например `python -m unittest backend.test_flow.FlowTest.test_registration_age_boundaries -v`, в активированном окружении.
+Для запуска одного теста укажите его имя, например `python -m unittest backend.test_flow.FlowTest.test_registration_age_boundaries -v`, в активированном окружении.
 
 Тесты требуют отдельной настройки `GREET_TEST_DATABASE_URL` и права `CREATE` в тестовой базе. Каждый сценарий создаёт случайную схему PostgreSQL, запускает FastAPI внутри процесса и удаляет свою схему после завершения. Отдельно запускать Uvicorn, собирать Flutter или подключать телефон не требуется.
 
@@ -114,6 +192,14 @@ $env:GREET_TEST_DATABASE_URL = $env:DATABASE_URL
 ### Статический анализ клиента
 
 Из корня репозитория выполните команды при установленном Flutter.
+
+**Linux (Bash)**
+
+```bash
+(cd mobile && flutter analyze)
+```
+
+**Windows (PowerShell)**
 
 ```powershell
 Set-Location mobile
