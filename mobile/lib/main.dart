@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 
+import 'appearance.dart';
+
 import 'account.dart';
 import 'account_security.dart';
 import 'api.dart';
@@ -11,8 +13,13 @@ import 'design.dart';
 import 'discovery.dart';
 import 'inbox.dart';
 import 'platform.dart' as platform;
+import 'orbit.dart';
 
-void main() => runApp(const GreetMateApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await appearance.load();
+  runApp(const GreetMateApp());
+}
 
 class GreetMateApp extends StatefulWidget {
   const GreetMateApp({super.key});
@@ -26,7 +33,6 @@ class _GreetMateAppState extends State<GreetMateApp> {
   final _navigator = GlobalKey<NavigatorState>();
   Json? _profile;
   Json? _catalogue;
-  ThemeMode _theme = ThemeMode.system;
   bool _restoring = true;
   String? _restoreError;
 
@@ -156,24 +162,41 @@ class _GreetMateAppState extends State<GreetMateApp> {
       onProfile: (value) => setState(() => _profile = value),
       onLogout: _signOut,
       onDeleted: _clearSession,
-      onToggleTheme: (isDark) =>
-          setState(() => _theme = isDark ? ThemeMode.dark : ThemeMode.light),
     );
   }
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
-    title: 'Greet & Mate',
-    debugShowCheckedModeBanner: false,
-    locale: const Locale('ru'),
-    supportedLocales: const [Locale('ru')],
-    localizationsDelegates: GlobalMaterialLocalizations.delegates,
-    theme: appTheme(Brightness.light),
-    darkTheme: appTheme(Brightness.dark),
-    themeMode: _theme,
-    navigatorKey: _navigator,
-    onGenerateRoute: _route,
-    home: _startPage(),
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: appearance,
+    builder: (context, _) => MaterialApp(
+      title: 'Greet & Mate',
+      debugShowCheckedModeBanner: false,
+      locale: const Locale('ru'),
+      supportedLocales: const [Locale('ru')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      theme: appTheme(Brightness.light),
+      darkTheme: appTheme(Brightness.dark),
+      themeMode: appearance.dark ? ThemeMode.dark : ThemeMode.light,
+      themeAnimationDuration: appearance.simple
+          ? Duration.zero
+          : const Duration(milliseconds: 220),
+      builder: (context, child) {
+        final media = MediaQuery.of(context);
+        if (!appearance.simple) return MediaQuery(data: media, child: child!);
+        return MediaQuery(
+          data: media.copyWith(
+            highContrast: true,
+            disableAnimations: true,
+            boldText: true,
+            textScaler: media.textScaler.clamp(minScaleFactor: 1.25),
+          ),
+          child: child!,
+        );
+      },
+      onGenerateRoute: _route,
+      navigatorKey: _navigator,
+      home: _startPage(),
+    ),
   );
 }
 
@@ -186,7 +209,6 @@ class _Home extends StatefulWidget {
     required this.onProfile,
     required this.onLogout,
     required this.onDeleted,
-    required this.onToggleTheme,
   });
   final Api api;
   final Json profile;
@@ -194,13 +216,18 @@ class _Home extends StatefulWidget {
   final ValueChanged<Json> onProfile;
   final Future<void> Function() onLogout;
   final Future<void> Function() onDeleted;
-  final ValueChanged<bool> onToggleTheme;
 
   @override
   State<_Home> createState() => _HomeState();
 }
 
-class _HomeState extends State<_Home> {
+class _HomeState extends State<_Home> with SingleTickerProviderStateMixin {
+  late final AnimationController _tabMotion = AnimationController(
+    vsync: this,
+    value: 1,
+    duration: const Duration(milliseconds: 230),
+  );
+
   int _index = 0;
   int _chatRevision = 0;
   int _notifications = 0;
@@ -221,6 +248,7 @@ class _HomeState extends State<_Home> {
   @override
   void dispose() {
     _inboxPoll.cancel();
+    _tabMotion.dispose();
     super.dispose();
   }
 
@@ -282,6 +310,10 @@ class _HomeState extends State<_Home> {
   ];
 
   void _select(int index) {
+    if (index != _index) appearance.pulse();
+    if (index != _index && !MediaQuery.disableAnimationsOf(context)) {
+      _tabMotion.forward(from: 0);
+    }
     setState(() {
       _index = index;
       if (index == 1) _chatRevision++;
@@ -291,111 +323,110 @@ class _HomeState extends State<_Home> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    final wide = MediaQuery.sizeOf(context).width >= 720;
+
+    final wide =
+        MediaQuery.sizeOf(context).width >= (appearance.simple ? 1000 : 800);
     return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surface,
-                border: Border(
-                  bottom: BorderSide(
-                    color: theme.colorScheme.outlineVariant.withValues(
-                      alpha: .5,
+      body: OrbitBackdrop(
+        child: SafeArea(
+          bottom: false,
+          child: Column(
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surface,
+                  border: Border(
+                    bottom: BorderSide(
+                      color: theme.colorScheme.outlineVariant.withValues(
+                        alpha: .5,
+                      ),
+                    ),
+                  ),
+                ),
+                child: PageWidth(
+                  width: 1060,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: Row(
+                      children: [
+                        const Flexible(child: FittedBox(child: Wordmark())),
+                        const Spacer(),
+                        if (wide) ...[
+                          for (var index = 0; index < _tabs.length; index++)
+                            TextButton.icon(
+                              onPressed: () => _select(index),
+                              icon: Icon(
+                                _index == index
+                                    ? _tabs[index].selected
+                                    : _tabs[index].icon,
+                                size: 19,
+                              ),
+                              style: navigationTabStyle(
+                                theme.colorScheme,
+                                selected: _index == index,
+                              ),
+                              label: Text(_tabs[index].label),
+                            ),
+                          const Spacer(),
+                        ],
+                        IconButton.filledTonal(
+                          tooltip: 'Уведомления',
+                          onPressed: _openInbox,
+                          icon: Badge.count(
+                            count: _notifications,
+                            isLabelVisible: _notifications > 0,
+                            child: const Icon(
+                              Icons.notifications_none_outlined,
+                            ),
+                          ),
+                        ),
+                        const AppearanceButton(),
+                      ],
                     ),
                   ),
                 ),
               ),
-              child: PageWidth(
-                width: 1060,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  child: Row(
+              Expanded(
+                child: AnimatedBuilder(
+                  animation: _tabMotion,
+                  builder: (context, child) {
+                    final value = Curves.easeOutCubic.transform(
+                      _tabMotion.value,
+                    );
+                    return Transform.translate(
+                      offset: Offset(0, 7 * (1 - value)),
+                      child: child,
+                    );
+                  },
+                  child: IndexedStack(
+                    index: _index,
                     children: [
-                      const Wordmark(),
-                      const Spacer(),
-                      if (wide) ...[
-                        for (var index = 0; index < _tabs.length; index++)
-                          TextButton.icon(
-                            onPressed: () => _select(index),
-                            icon: Icon(
-                              _index == index
-                                  ? _tabs[index].selected
-                                  : _tabs[index].icon,
-                              size: 19,
-                            ),
-                            style: TextButton.styleFrom(
-                              foregroundColor: _index == index
-                                  ? theme.colorScheme.primary
-                                  : theme.colorScheme.onSurface,
-                              backgroundColor: _index == index
-                                  ? theme.colorScheme.primaryContainer
-                                  : null,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 15,
-                                vertical: 12,
-                              ),
-                            ),
-                            label: Text(_tabs[index].label),
-                          ),
-                        const Spacer(),
-                      ],
-                      IconButton.filledTonal(
-                        tooltip: 'Уведомления',
-                        onPressed: _openInbox,
-                        icon: Badge.count(
-                          count: _notifications,
-                          isLabelVisible: _notifications > 0,
-                          child: const Icon(Icons.notifications_none_outlined),
-                        ),
+                      DiscoveryTab(
+                        api: widget.api,
+                        profile: widget.profile,
+                        catalogue: widget.catalogue,
+                        onProfile: () => _select(2),
+                        onMatch: (_) => setState(() => _chatRevision++),
                       ),
-                      const SizedBox(width: 6),
-                      IconButton.filledTonal(
-                        tooltip: dark ? 'Светлая тема' : 'Тёмная тема',
-                        onPressed: () => widget.onToggleTheme(!dark),
-                        icon: Icon(
-                          dark
-                              ? Icons.light_mode_outlined
-                              : Icons.dark_mode_outlined,
-                          size: 20,
-                        ),
+                      MatchesTab(
+                        api: widget.api,
+                        revision: _chatRevision,
+                        active: _index == 1,
+                      ),
+                      ProfileTab(
+                        api: widget.api,
+                        profile: widget.profile,
+                        catalogue: widget.catalogue,
+                        onChange: widget.onProfile,
+                        onLogout: widget.onLogout,
+                        onDeleted: widget.onDeleted,
                       ),
                     ],
                   ),
                 ),
               ),
-            ),
-            Expanded(
-              child: IndexedStack(
-                index: _index,
-                children: [
-                  DiscoveryTab(
-                    api: widget.api,
-                    profile: widget.profile,
-                    catalogue: widget.catalogue,
-                    onProfile: () => _select(2),
-                    onMatch: (_) => setState(() => _chatRevision++),
-                  ),
-                  MatchesTab(
-                    api: widget.api,
-                    revision: _chatRevision,
-                    active: _index == 1,
-                  ),
-                  ProfileTab(
-                    api: widget.api,
-                    profile: widget.profile,
-                    catalogue: widget.catalogue,
-                    onChange: widget.onProfile,
-                    onLogout: widget.onLogout,
-                    onDeleted: widget.onDeleted,
-                  ),
-                ],
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
       bottomNavigationBar: wide

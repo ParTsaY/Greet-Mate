@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:17
+    image: ${GREET_PG_IMAGE:-postgres:17}
     environment:
       POSTGRES_DB: greet_mate
       POSTGRES_USER: greet

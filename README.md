@@ -4,6 +4,19 @@
 
 [Техническое задание, редакция 1.0](docs/technical-specification-v1.0.docx)
 
+## Показ на Android по USB с Linux
+
+PostgreSQL и API работают на ноутбуке. Подключите телефон с включённой отладкой по USB и подтвердите доступ. Нужны Docker Compose, Python 3.11+ с venv, OpenSSL, curl и Android Platform Tools (adb).
+
+1. Для показа в браузере один раз соберите клиент из корня проекта командой `(cd mobile && flutter pub get && flutter build web --no-web-resources-cdn)`. После изменений клиента повторите сборку.
+2. Запустите `./demo-phone.sh`. Сервер доступен на ноутбуке по адресу `http://127.0.0.1:18765/`. Оставьте терминал открытым.
+3. Во втором терминале выполните `./open-android.sh`. Если adb отсутствует в PATH, укажите путь через `ADB=/путь/к/adb ./open-android.sh`.
+4. Выберите обычный вход и введите `artem.greet-demo@example.org` и пароль из `data/login.txt`. Кнопка «Попробовать демо» создаёт отдельную сессию. Для показа мэтча поставьте лайк Ане. В «Мэтчах» доступны три готовые переписки.
+
+Для нативного запуска с установленным Android SDK вместо шагов 1 и 3 выполните после запуска сервера `adb reverse tcp:18765 tcp:18765`, затем `(cd mobile && flutter run --dart-define=API_BASE_URL=http://127.0.0.1:18765)`.
+
+Скрипт использует отдельный проект Docker Compose `greetmate_phone` и порт PostgreSQL 55437 на localhost. Данные и реакции сохраняются между запусками. Файлы `data/demo.env` и `data/login.txt` содержат пароли. Храните их локально. Для остановки нажмите Ctrl+C и выполните `docker compose --env-file data/demo.env -p greetmate_phone stop db`.
+
 ## Как запустить
 
 Понадобятся Python 3.11+, PostgreSQL 17 и Flutter 3.50.1 с поддержкой web. Выполняйте команды из корня репозитория.
