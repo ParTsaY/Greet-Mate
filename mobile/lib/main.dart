@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'appearance.dart';
 
 import 'account.dart';
 import 'api.dart';
@@ -7,7 +8,11 @@ import 'design.dart';
 import 'discovery.dart';
 import 'orbit.dart';
 
-void main() => runApp(const GreetMateApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await appearance.load();
+  runApp(const GreetMateApp());
+}
 
 class GreetMateApp extends StatefulWidget {
   const GreetMateApp({super.key});
@@ -20,7 +25,6 @@ class _GreetMateAppState extends State<GreetMateApp> {
   final _api = Api();
   Json? _profile;
   Json? _catalogue;
-  ThemeMode _theme = ThemeMode.dark;
 
   Future<void> _signIn(String token) async {
     _api.token = token;
@@ -68,28 +72,44 @@ class _GreetMateAppState extends State<GreetMateApp> {
   }
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
-    title: 'Greet & Mate',
-    debugShowCheckedModeBanner: false,
-    locale: const Locale('ru'),
-    supportedLocales: const [Locale('ru')],
-    localizationsDelegates: GlobalMaterialLocalizations.delegates,
-    theme: appTheme(Brightness.light),
-    darkTheme: appTheme(Brightness.dark),
-    themeMode: _theme,
-    onGenerateRoute: _route,
-    home: _profile == null
-        ? WelcomePage(api: _api, onSession: _signIn)
-        : _Home(
-            api: _api,
-            profile: _profile!,
-            catalogue: _catalogue!,
-            onProfile: (profile) => setState(() => _profile = profile),
-            onLogout: _signOut,
-            onToggleTheme: (isDark) => setState(
-              () => _theme = isDark ? ThemeMode.dark : ThemeMode.light,
-            ),
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: appearance,
+    builder: (context, _) => MaterialApp(
+      title: 'Greet & Mate',
+      debugShowCheckedModeBanner: false,
+      locale: const Locale('ru'),
+      supportedLocales: const [Locale('ru')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      theme: appTheme(Brightness.light),
+      darkTheme: appTheme(Brightness.dark),
+      themeMode: appearance.dark ? ThemeMode.dark : ThemeMode.light,
+      themeAnimationDuration: appearance.simple
+          ? Duration.zero
+          : const Duration(milliseconds: 220),
+      builder: (context, child) {
+        final media = MediaQuery.of(context);
+        if (!appearance.simple) return MediaQuery(data: media, child: child!);
+        return MediaQuery(
+          data: media.copyWith(
+            highContrast: true,
+            disableAnimations: true,
+            boldText: true,
+            textScaler: media.textScaler.clamp(minScaleFactor: 1.25),
           ),
+          child: child!,
+        );
+      },
+      onGenerateRoute: _route,
+      home: _profile == null
+          ? WelcomePage(api: _api, onSession: _signIn)
+          : _Home(
+              api: _api,
+              profile: _profile!,
+              catalogue: _catalogue!,
+              onProfile: (profile) => setState(() => _profile = profile),
+              onLogout: _signOut,
+            ),
+    ),
   );
 }
 
@@ -100,14 +120,12 @@ class _Home extends StatefulWidget {
     required this.catalogue,
     required this.onProfile,
     required this.onLogout,
-    required this.onToggleTheme,
   });
   final Api api;
   final Json profile;
   final Json catalogue;
   final ValueChanged<Json> onProfile;
   final Future<void> Function() onLogout;
-  final ValueChanged<bool> onToggleTheme;
 
   @override
   State<_Home> createState() => _HomeState();
@@ -148,6 +166,7 @@ class _HomeState extends State<_Home> with SingleTickerProviderStateMixin {
   ];
 
   void _select(int index) {
+    if (index != _index) appearance.pulse();
     if (index != _index && !MediaQuery.disableAnimationsOf(context)) {
       _tabMotion.forward(from: 0);
     }
@@ -160,8 +179,9 @@ class _HomeState extends State<_Home> with SingleTickerProviderStateMixin {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    final wide = MediaQuery.sizeOf(context).width >= 720;
+
+    final wide =
+        MediaQuery.sizeOf(context).width >= (appearance.simple ? 1000 : 800);
     return Scaffold(
       body: OrbitBackdrop(
         child: SafeArea(
@@ -185,7 +205,7 @@ class _HomeState extends State<_Home> with SingleTickerProviderStateMixin {
                     padding: const EdgeInsets.symmetric(vertical: 10),
                     child: Row(
                       children: [
-                        const Wordmark(),
+                        const Flexible(child: FittedBox(child: Wordmark())),
                         const Spacer(),
                         if (wide) ...[
                           for (var index = 0; index < _tabs.length; index++)
@@ -197,32 +217,15 @@ class _HomeState extends State<_Home> with SingleTickerProviderStateMixin {
                                     : _tabs[index].icon,
                                 size: 19,
                               ),
-                              style: TextButton.styleFrom(
-                                foregroundColor: _index == index
-                                    ? theme.colorScheme.primary
-                                    : theme.colorScheme.onSurface,
-                                backgroundColor: _index == index
-                                    ? theme.colorScheme.primaryContainer
-                                    : null,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 15,
-                                  vertical: 12,
-                                ),
+                              style: navigationTabStyle(
+                                theme.colorScheme,
+                                selected: _index == index,
                               ),
                               label: Text(_tabs[index].label),
                             ),
                           const Spacer(),
                         ],
-                        IconButton.filledTonal(
-                          tooltip: dark ? 'Светлая тема' : 'Тёмная тема',
-                          onPressed: () => widget.onToggleTheme(!dark),
-                          icon: Icon(
-                            dark
-                                ? Icons.light_mode_outlined
-                                : Icons.dark_mode_outlined,
-                            size: 20,
-                          ),
-                        ),
+                        const AppearanceButton(),
                       ],
                     ),
                   ),
@@ -235,12 +238,9 @@ class _HomeState extends State<_Home> with SingleTickerProviderStateMixin {
                     final value = Curves.easeOutCubic.transform(
                       _tabMotion.value,
                     );
-                    return Opacity(
-                      opacity: .7 + .3 * value,
-                      child: Transform.translate(
-                        offset: Offset(0, 7 * (1 - value)),
-                        child: child,
-                      ),
+                    return Transform.translate(
+                      offset: Offset(0, 7 * (1 - value)),
+                      child: child,
                     );
                   },
                   child: IndexedStack(

@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'appearance.dart';
 import 'package:image_picker/image_picker.dart';
 
 import 'api.dart';
@@ -219,16 +220,17 @@ class _WelcomePageState extends State<WelcomePage> {
                   final intro = Stack(
                     clipBehavior: Clip.hardEdge,
                     children: [
-                      Positioned(
-                        top: wide ? -12 : -16,
-                        right: wide ? -94 : -59,
-                        child: SignalDial(
-                          color: colors.primary.withValues(
-                            alpha: wide ? .64 : .74,
+                      if (!appearance.simple)
+                        Positioned(
+                          top: wide ? -12 : -16,
+                          right: wide ? -94 : -59,
+                          child: SignalDial(
+                            color: colors.primary.withValues(
+                              alpha: wide ? .64 : .74,
+                            ),
+                            size: wide ? 258 : 187,
                           ),
-                          size: wide ? 258 : 187,
                         ),
-                      ),
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -281,7 +283,13 @@ class _WelcomePageState extends State<WelcomePage> {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Wordmark(),
+                      const Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Flexible(child: FittedBox(child: Wordmark())),
+                          AppearanceButton(),
+                        ],
+                      ),
                       SizedBox(height: wide ? 64 : 32),
                       if (wide)
                         Row(

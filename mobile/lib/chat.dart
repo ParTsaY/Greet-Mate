@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'package:collection/collection.dart';
 
 import 'package:material_ui/material_ui.dart';
+import 'appearance.dart';
 
 import 'api.dart';
 import 'design.dart';
@@ -25,6 +27,7 @@ class _MatchesTabState extends State<MatchesTab> {
   late Future<Json> _result;
   late final Timer _refreshTimer;
   bool _refreshing = false;
+  Json? _lastList;
 
   @override
   void initState() {
@@ -51,6 +54,10 @@ class _MatchesTabState extends State<MatchesTab> {
 
   void _load() {
     final result = widget.api.call('GET', '/chats');
+    result.then((value) {
+      if (mounted && identical(result, _result)) _lastList = value;
+    }, onError: (Object _) {});
+    _lastList = null;
     setState(() {
       _result = result;
     });
@@ -62,7 +69,10 @@ class _MatchesTabState extends State<MatchesTab> {
     final previous = _result;
     try {
       final result = await widget.api.call('GET', '/chats');
-      if (mounted && identical(previous, _result)) {
+      if (mounted &&
+          identical(previous, _result) &&
+          !const DeepCollectionEquality().equals(_lastList, result)) {
+        _lastList = result;
         setState(() => _result = Future.value(result));
       }
     } catch (_) {
@@ -294,6 +304,21 @@ class _ChatPageState extends State<ChatPage> {
       ]);
       if (!mounted) return;
       final newest = items(page);
+      // The server returns a recent window. Older locally loaded history stays intact.
+      const same = DeepCollectionEquality();
+      if (_error == null &&
+          _suggestionsLoaded &&
+          same.equals(chat, _chat) &&
+          (!_blind || same.equals(_requests, items(extra.first))) &&
+          newest.length <= _messages.length &&
+          (newest.length != _messages.length ||
+              _hasMore == (page['has_more'] == true)) &&
+          same.equals(
+            newest,
+            _messages.sublist(_messages.length - newest.length),
+          )) {
+        return;
+      }
       final scrollToBottom =
           _messages.isEmpty ||
           (_scroll.hasClients && _scroll.position.extentAfter <= 100);
@@ -365,6 +390,7 @@ class _ChatPageState extends State<ChatPage> {
     if (_sending || _closed || text.trim().isEmpty) return;
     if (_pending?.text != text) _pending = (id: messageId(), text: text);
     final draft = _pending!;
+    appearance.pulse();
     setState(() {
       _sending = true;
       _sendError = null;
@@ -512,7 +538,7 @@ class _ChatPageState extends State<ChatPage> {
       body: Stack(
         fit: StackFit.expand,
         children: [
-          if (_chat != null) const ChatSky(),
+          if (_chat != null && !appearance.simple) const ChatSky(),
           SafeArea(
             top: false,
             child: PageWidth(
