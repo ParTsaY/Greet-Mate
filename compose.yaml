@@ -1,0 +1,19 @@
+services:
+  db:
+    image: ${GREET_PG_IMAGE:-postgres:17}
+    environment:
+      POSTGRES_DB: greet_mate
+      POSTGRES_USER: greet
+      POSTGRES_PASSWORD: ${PGPASSWORD:?Set PGPASSWORD before starting PostgreSQL}
+    ports:
+      - "127.0.0.1:${GREET_PG_PORT:-5432}:5432"
+    volumes:
+      - greet_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U greet -d greet_mate"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  greet_pgdata:

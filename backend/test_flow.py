@@ -1,25 +1,50 @@
 import io
-import tempfile
+import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from . import domain
+from . import accounts, domain
 from .main import create_app
 
 
-class FlowTest(unittest.TestCase):
+class PostgresTest(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / "test.sqlite3"
-        self.client = self.enterContext(TestClient(create_app(self.path)))
+        dsn = os.environ.get("GREET_TEST_DATABASE_URL")
+        if not dsn:
+            self.fail("Задайте GREET_TEST_DATABASE_URL для интеграционных тестов PostgreSQL.")
+        schema = "greet_test_" + uuid4().hex
+        admin = self.enterContext(psycopg.connect(dsn, autocommit=True))
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        self.addCleanup(admin.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+        self.dsn = make_conninfo(dsn, options=f"-c search_path={schema}")
+
+
+class FlowTest(PostgresTest):
+    def setUp(self):
+        super().setUp()
+        app = create_app(self.dsn)
+        self.client = self.enterContext(TestClient(app))
+        self.db = app.state.db
+        self.mail = {}
+        self.enterContext(patch.object(accounts, "send_code", side_effect=self.deliver_test_code))
+
+    def deliver_test_code(self, email, purpose, code):
+        self.mail[email, purpose] = code
+        return True
+
+    def verify(self, email, auth):
+        code = self.mail[email.casefold(), "VERIFY_EMAIL"]
+        response = self.api("POST", "/auth/email/verify", headers=auth, json={"code": code})
+        self.assertEqual(response.status_code, 204, response.text)
 
     def api(self, method, path, **kwargs):
         return self.client.request(method, f"/api/v1{path}", **kwargs)
@@ -31,6 +56,7 @@ class FlowTest(unittest.TestCase):
         })
         self.assertEqual(registered.status_code, 201, registered.text)
         auth = {"Authorization": "Bearer " + registered.json()["access_token"]}
+        self.verify(f"{name}@example.org", auth)
         draft = self.api("GET", "/users/me", headers=auth)
         profile = {
             "name": name, "city": city, "goal": goal, "bio": "Очень люблю пить кофе и читать книги.",
@@ -55,6 +81,290 @@ class FlowTest(unittest.TestCase):
     def reaction(self, auth, target, mode="BLIND", action="LIKE"):
         return self.api("PUT", f"/users/{target}/reaction", headers=auth,
                         json={"mode": mode, "action_type": action})
+
+    def daily_offer(self, auth, **filters):
+        response = self.api("GET", "/daily-recommendation", headers=auth, params=filters)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        return response.json()["recommendation"]
+
+    def daily_reply(self, auth, offer, action="LIKE", **extra):
+        return self.api("POST", f"/daily-recommendation/{offer['id']}/response", headers=auth,
+                        json={"action_type": action, **extra})
+
+    def change_goal(self, auth, goal):
+        current = self.api("GET", "/users/me", headers=auth)
+        fields = ("name", "city", "goal", "bio", "interests", "avatar")
+        body = {key: current.json()[key] for key in fields}
+        body["goal"] = goal
+        edited = self.api("PATCH", "/users/me", headers={**auth, "If-Match": current.headers["ETag"]},
+                          json=body)
+        self.assertEqual(edited.status_code, 200, edited.text)
+
+    def test_cookie_session_restores_and_logout_revokes_it(self):
+        response = self.api("POST", "/auth/demo", headers={"X-Greet-Session": "cookie"})
+        self.assertEqual(response.status_code, 201)
+        cookie = response.headers["set-cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=strict", cookie)
+        self.assertIn(f"Max-Age={domain.SESSION_LIFETIME}", cookie)
+        token = response.json()["access_token"]
+        self.assertEqual(self.api("GET", "/users/me").status_code, 200)
+        switched = self.api("GET", "/users/me", headers={"X-Greet-Account": "999"})
+        self.assertEqual(switched.json()["detail"]["code"], "SESSION_CHANGED")
+        denied = self.api("PUT", "/users/me/visibility", json={"visible": False},
+                          headers={"Origin": "https://another.example"})
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(self.api("POST", "/auth/logout").status_code, 204)
+        self.assertEqual(self.api("GET", "/users/me").status_code, 401)
+        self.assertEqual(self.api("GET", "/users/me", headers={"Authorization": f"Bearer {token}"}).status_code, 401)
+
+    def test_verification_code_expires_and_is_single_use(self):
+        email = "verify@example.org"
+        with patch.object(domain, "now", return_value=2_000_000_000) as clock:
+            response = self.api("POST", "/auth/register", json={
+                "email": email, "password": "testing 12345", "birth_date": "2002-12-10",
+                "consent": True, "rules_accepted": True,
+            })
+            self.assertEqual(response.status_code, 201)
+            auth = {"Authorization": "Bearer " + response.json()["access_token"]}
+            self.assertEqual(self.api("GET", "/users/me", headers=auth).json()["status"], "EMAIL_UNVERIFIED")
+            self.assertEqual(self.api("GET", "/recommendations", headers=auth).status_code, 403)
+            self.assertEqual(self.api("POST", "/auth/email/resend", headers=auth).status_code, 429)
+            old_code = self.mail[email, "VERIFY_EMAIL"]
+            clock.return_value += accounts.CODE_LIFETIME
+            self.assertEqual(self.api("POST", "/auth/email/verify", headers=auth,
+                                      json={"code": old_code}).status_code, 422)
+            self.assertEqual(self.api("POST", "/auth/email/resend", headers=auth).status_code, 200)
+            self.verify(email, auth)
+            self.assertEqual(self.api("GET", "/users/me", headers=auth).json()["status"], "ONBOARDING")
+            self.assertEqual(self.api("POST", "/auth/email/verify", headers=auth,
+                                      json={"code": self.mail[email, "VERIFY_EMAIL"]}).status_code, 422)
+
+    def test_password_reset_revokes_existing_sessions(self):
+        _, owner = self.account("Daria")
+        known = {"email": "daria@example.org"}
+        first = self.api("POST", "/auth/password-reset/request", json=known)
+        absent = self.api("POST", "/auth/password-reset/request", json={"email": "absent@example.org"})
+        self.assertEqual(first.status_code, 202)
+        self.assertEqual(first.json(), absent.json())
+        payload = {**known, "code": self.mail["daria@example.org", "RESET_PASSWORD"], "password": "new password 222"}
+        self.assertEqual(self.api("POST", "/auth/password-reset/confirm", json=payload).status_code, 204)
+        self.assertEqual(self.api("POST", "/auth/password-reset/confirm", json=payload).status_code, 422)
+        self.assertEqual(self.api("GET", "/users/me", headers=owner).status_code, 401)
+        self.assertEqual(self.api("POST", "/auth/login", json={**known, "password": "testing 12345"}).status_code, 401)
+        self.assertEqual(self.api("POST", "/auth/login", json={**known, "password": payload["password"]}).status_code, 200)
+
+    def test_profile_pause_and_account_deletion(self):
+        owner_id, owner = self.account("Daria")
+        partner_id, partner = self.account("Boris")
+        _, searcher = self.account("Mila")
+        photo_id = self.photo(owner)
+        self.reaction(owner, partner_id, "NORMAL")
+        chat_id = self.reaction(partner, owner_id, "NORMAL").json()["chat_id"]
+        paused = self.api("PUT", "/users/me/visibility", headers=owner, json={"visible": False})
+        self.assertEqual(paused.json()["status"], "PAUSED")
+        self.assertEqual(self.api("GET", f"/users/{owner_id}/profile", headers=searcher).status_code, 404)
+        self.assertEqual(self.api("GET", f"/chats/{chat_id}", headers=partner).status_code, 200)
+        visible = self.api("PUT", "/users/me/visibility", headers=owner, json={"visible": True})
+        self.assertEqual(visible.json()["status"], "ACTIVE")
+        self.assertEqual(self.api("GET", f"/users/{owner_id}/profile", headers=searcher).status_code, 200)
+        deleted = self.api("DELETE", "/users/me", headers=owner, json={"confirm": True, "password": "testing 12345"})
+        self.assertEqual(deleted.status_code, 204, deleted.text)
+        self.assertEqual(self.api("GET", "/users/me", headers=owner).status_code, 401)
+        self.assertEqual(self.api("GET", f"/chats/{chat_id}", headers=partner).status_code, 404)
+        self.assertEqual(self.api("GET", f"/media/photos/{photo_id}", headers=partner).status_code, 404)
+
+    def test_search_preferences_persist_in_each_mode_and_apply_to_daily(self):
+        _, viewer = self.account("Daria")
+        distant, _ = self.account("Boris", city="Сортавала", interests=["Кино", "Кофе", "Музыка"])
+        self.account("Mila", city="Сортавала", interests=["Готовка", "Походы", "Спорт"])
+        local, _ = self.account("Anna")
+        payload = {"city": "Сортавала", "min_age": 18, "max_age": 99, "tags": ["Кофе", "Дизайн"]}
+        self.assertEqual(self.api("PUT", "/users/me/search-preferences/NORMAL", headers=viewer, json=payload).json(), payload)
+        self.assertEqual(self.api("GET", "/users/me/search-preferences/NORMAL", headers=viewer).json(), payload)
+        normal = self.api("GET", "/recommendations", headers=viewer).json()["items"]
+        blind = self.api("GET", "/recommendations?mode=BLIND", headers=viewer).json()["items"]
+        self.assertEqual([card["id"] for card in normal], [distant])
+        self.assertEqual([card["id"] for card in blind], [local])
+        self.assertEqual(self.daily_offer(viewer)["profile"]["id"], distant)
+        self.assertEqual(self.reaction(viewer, distant, "NORMAL").status_code, 200)
+
+    def test_inbox_and_chat_read_cursor_use_distinct_message_ids(self):
+        actor_id, actor = self.account("Daria")
+        other_id, other = self.account("Boris")
+        _, stranger = self.account("Mila")
+        self.reaction(actor, other_id, "NORMAL")
+        chat_id = self.reaction(other, actor_id, "NORMAL").json()["chat_id"]
+        first_inbox = self.api("GET", "/notifications", headers=other).json()
+        self.assertEqual([event["kind"] for event in first_inbox["items"]], ["MATCH"])
+        message = {"client_message_id": str(uuid4()), "text": "Привет!"}
+        message_url = f"/chats/{chat_id}/messages"
+        created = self.api("POST", message_url, headers=actor, json=message).json()
+        self.assertEqual(self.api("POST", message_url, headers=actor, json=message).status_code, 200)
+        latest = self.api("GET", f"/notifications?since={first_inbox['cursor']}", headers=other).json()
+        self.assertEqual([event["kind"] for event in latest["items"]], ["MESSAGE"])
+        self.assertEqual(self.api("GET", "/chats", headers=other).json()["items"][0]["unread_count"], 1)
+        read_url = f"/chats/{chat_id}/read"
+        self.assertEqual(self.api("PUT", read_url, headers=stranger, json={"message_id": created["id"]}).status_code, 404)
+        self.assertEqual(self.api("PUT", read_url, headers=other, json={"message_id": created["id"]}).status_code, 204)
+        self.assertEqual(self.api("GET", "/chats", headers=other).json()["unread_count"], 0)
+        self.assertEqual(self.api("GET", "/notifications", headers=other).json()["unread_count"], 0)
+
+    def test_report_queue_checks_membership_and_moderator_role(self):
+        actor_id, actor = self.account("Daria")
+        other_id, other = self.account("Boris")
+        _, outsider = self.account("Mila")
+        _, moderator = self.account("Mod")
+        self.reaction(actor, other_id)
+        chat_id = self.reaction(other, actor_id).json()["chat_id"]
+        message = self.api("POST", f"/chats/{chat_id}/messages", headers=other, json={
+            "text": "Пример сообщения для жалобы", "client_message_id": str(uuid4()),
+        }).json()
+        report_url = f"/messages/{message['id']}/report"
+        details = {"reason": "SPAM", "comment": "Тест жалобы"}
+        self.assertEqual(self.api("POST", report_url, headers=other, json=details).status_code, 404)
+        self.assertEqual(self.api("POST", report_url, headers=outsider, json=details).status_code, 404)
+        report = self.api("POST", report_url, headers=actor, json=details).json()
+        self.assertEqual(self.api("POST", report_url, headers=actor, json=details).json(), report)
+        with patch.dict("os.environ", {"GREET_MODERATOR_EMAILS": "mod@example.org"}):
+            self.assertEqual(self.api("GET", "/moderation/reports", headers=actor).status_code, 403)
+            queue = self.api("GET", "/moderation/reports", headers=moderator).json()["items"]
+            self.assertEqual([item["id"] for item in queue], [report["id"]])
+            self.assertEqual(queue[0]["text"], message["text"])
+            reviewed = self.api("PATCH", f"/moderation/reports/{report['id']}", headers=moderator,
+                                json={"status": "RESOLVED"})
+            self.assertEqual(reviewed.json()["status"], "RESOLVED")
+            self.assertEqual(self.api("GET", "/moderation/reports", headers=moderator).json()["items"], [])
+
+    def test_daily_uses_feed_filters_and_keeps_original_offer(self):
+        _, viewer = self.account("Daria")
+        matching, _ = self.account("Boris")
+        self.account("Igor", interests=["Книги", "Спорт", "Кино"])
+        self.account("Nina", city="Сортавала")
+        self.account("Mila", goal="ROMANTIC")
+        offer = self.daily_offer(viewer, mode="BLIND", min_age=20, max_age=40, tag="Кофе")
+        self.assertEqual(offer["profile"]["id"], matching)
+        self.assertEqual(offer["mode"], "BLIND")
+        self.assertEqual(offer["status"], "ACTIVE")
+        self.assertNotIn("photo_id", offer["profile"])
+        self.assertNotIn("avatar", offer["profile"])
+        self.assertEqual(self.daily_offer(viewer, mode="NORMAL", tag="Спорт"), offer)
+        with TestClient(create_app(self.dsn)) as reopened:
+            response = reopened.get("/api/v1/daily-recommendation", headers=viewer)
+        self.assertEqual(response.json()["recommendation"], offer)
+
+    def test_empty_daily_does_not_consume_window(self):
+        _, viewer = self.account("Daria")
+        self.assertIsNone(self.daily_offer(viewer))
+        target, _ = self.account("Boris")
+        self.assertIsNone(self.daily_offer(viewer, min_age=98))
+        self.assertIsNone(self.daily_offer(viewer, tag="Спорт"))
+        with self.db.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM daily_recommendations").fetchone()["n"], 0)
+        self.assertEqual(self.daily_offer(viewer)["profile"]["id"], target)
+
+    def test_daily_expires_at_exact_server_boundary(self):
+        with patch.object(domain, "now", return_value=2_000_000_000) as clock:
+            _, viewer = self.account("Daria")
+            self.account("Boris")
+            offer = self.daily_offer(viewer)
+            self.assertEqual(offer["expires_at"], domain.iso(clock.return_value + domain.DAY))
+            clock.return_value += domain.DAY - 1
+            self.assertEqual(self.daily_offer(viewer)["id"], offer["id"])
+            self.assertEqual(self.daily_reply(viewer, offer, "PASS").status_code, 200)
+            clock.return_value += 1
+            session = self.api("POST", "/auth/login", json={
+                "email": "daria@example.org", "password": "testing 12345",
+            })
+            self.assertEqual(session.status_code, 200, session.text)
+            viewer = {"Authorization": "Bearer " + session.json()["access_token"]}
+            expired = self.daily_reply(viewer, offer, "PASS")
+            self.assertEqual(expired.status_code, 409)
+            self.assertEqual(expired.json()["detail"]["code"], "DAILY_EXPIRED")
+            replacement = self.daily_offer(viewer, mode="BLIND")
+            self.assertNotEqual(replacement["id"], offer["id"])
+            self.assertEqual(replacement["issued_at"], offer["expires_at"])
+
+    def test_daily_is_atomic_on_concurrent_issuance_and_response(self):
+        viewer_id, viewer = self.account("Daria")
+        target_id, _ = self.account("Boris")
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            offers = list(workers.map(lambda _: self.daily_offer(viewer), range(8)))
+            self.assertTrue(all(offer == offers[0] for offer in offers))
+            actions = ["LIKE", "PASS"] * 4
+            replies = list(workers.map(lambda action: self.daily_reply(viewer, offers[0], action), actions))
+        winners = {action for action, reply in zip(actions, replies) if reply.status_code == 200}
+        self.assertEqual(len(winners), 1)
+        winner = winners.pop()
+        successful = replies[actions.index(winner)].json()
+        for action, reply in zip(actions, replies):
+            if action == winner:
+                self.assertEqual(reply.json(), successful)
+            else:
+                self.assertEqual(reply.status_code, 409)
+                self.assertEqual(reply.json()["detail"]["code"], "ALREADY_RESPONDED")
+        self.assertFalse(successful["is_match"])
+        self.assertEqual(successful["source"], "DAILY")
+        with self.db.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM daily_recommendations").fetchone()["n"], 1)
+            reaction = db.execute("SELECT actor,target,action,source FROM reactions").fetchone()
+            self.assertEqual(tuple(reaction.values()), (int(viewer_id), int(target_id), winner, "DAILY"))
+
+    def test_daily_matches_only_in_same_mode_and_preserves_retry_result(self):
+        viewer_id, viewer = self.account("Daria")
+        _, partner = self.account("Boris")
+        offer = self.daily_offer(viewer, mode="BLIND")
+        self.assertFalse(self.reaction(partner, viewer_id, "NORMAL").json()["is_match"])
+        first = self.daily_reply(viewer, offer)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertFalse(first.json()["is_match"])
+        self.assertEqual(self.daily_offer(viewer)["status"], "RESPONDED")
+        mutual = self.reaction(partner, viewer_id, "BLIND")
+        self.assertTrue(mutual.json()["is_match"])
+        self.assertEqual(self.daily_reply(viewer, offer).json(), first.json())
+        chats = self.api("GET", "/chats", headers=viewer).json()["items"]
+        self.assertEqual(len(chats), 1)
+        self.assertEqual(chats[0]["id"], mutual.json()["chat_id"])
+
+    def test_daily_like_reuses_mutual_match_and_checks_owner(self):
+        viewer_id, viewer = self.account("Daria")
+        _, partner = self.account("Boris")
+        offer = self.daily_offer(viewer)
+        self.assertEqual(self.daily_reply(partner, offer).status_code, 404)
+        self.assertEqual(self.daily_reply(viewer, offer, source="FEED").status_code, 422)
+        self.assertFalse(self.reaction(partner, viewer_id, "NORMAL").json()["is_match"])
+        matched = self.daily_reply(viewer, offer)
+        self.assertEqual(matched.status_code, 200, matched.text)
+        self.assertTrue(matched.json()["is_match"])
+        self.assertEqual(self.daily_reply(viewer, offer).json(), matched.json())
+        chats = self.api("GET", "/chats", headers=viewer).json()["items"]
+        self.assertEqual([chat["id"] for chat in chats], [matched.json()["chat_id"]])
+
+    def test_daily_unavailable_after_goal_change_block_or_deletion(self):
+        viewers = [self.account(name, city=city) for name, city in
+                   zip(("Daria", "Mila", "Anya"), domain.CITIES)]
+        targets = [self.account(name, city=city) for name, city in
+                   zip(("Boris", "Igor", "Taras"), domain.CITIES)]
+        for index, ((viewer_id, viewer), (target_id, target)) in enumerate(zip(viewers, targets)):
+            with self.subTest(index=index):
+                offer = self.daily_offer(viewer)
+                self.assertEqual(offer["profile"]["id"], target_id)
+                if index == 0:
+                    self.change_goal(target, "ROMANTIC")
+                    self.change_goal(target, "COMMUNICATION")
+                elif index == 1:
+                    self.assertEqual(self.api("PUT", f"/users/{viewer_id}/block", headers=target).status_code, 204)
+                else:
+                    with self.db.transaction(write=True) as db:
+                        db.execute("DELETE FROM accounts WHERE id=%s", (target_id,))
+                unavailable = self.daily_reply(viewer, offer)
+                self.assertEqual(unavailable.status_code, 409)
+                self.assertEqual(unavailable.json()["detail"]["code"], "DAILY_UNAVAILABLE")
+                current = self.daily_offer(viewer, mode="BLIND")
+                self.assertEqual(current["id"], offer["id"])
+                self.assertEqual(current["status"], "UNAVAILABLE")
+                self.assertIsNone(current["profile"])
 
     def test_mutual_match_message_and_persistence(self):
         first, a = self.account("Anna")
@@ -83,9 +393,63 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.api("POST", path, headers=a, json=payload).status_code, 200)
         conflicting = {**payload, "text": "Новый текст"}
         self.assertEqual(self.api("POST", path, headers=a, json=conflicting).status_code, 409)
-        with TestClient(create_app(self.path)) as reopened:
+        with TestClient(create_app(self.dsn)) as reopened:
             history = reopened.get(f"/api/v1{path}", headers=b).json()["items"]
         self.assertEqual([message["text"] for message in history], [payload["text"]])
+
+    def test_concurrent_messages_and_profile_edits(self):
+        first, a = self.account("Anna")
+        second, b = self.account("Boris")
+        self.reaction(a, second, "NORMAL")
+        chat = self.reaction(b, first, "NORMAL").json()["chat_id"]
+        path = f"/chats/{chat}/messages"
+        payload = {"text": "Один ответ", "client_message_id": str(uuid4())}
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            responses = list(workers.map(lambda _: self.api("POST", path, headers=a, json=payload), range(6)))
+        self.assertEqual(sorted(r.status_code for r in responses), [200] * 5 + [201])
+        self.assertEqual(len({r.json()["id"] for r in responses}), 1)
+        self.assertEqual(self.api("GET", "/chats", headers=b).json()["unread_count"], 1)
+        notices = self.api("GET", "/notifications", headers=b).json()["items"]
+        self.assertEqual([item["kind"] for item in notices], ["MESSAGE", "MATCH"])
+
+        current = self.api("GET", "/users/me", headers=a)
+        fields = ("name", "city", "goal", "bio", "interests", "avatar")
+        profile = {field: current.json()[field] for field in fields}
+        headers = {**a, "If-Match": current.headers["ETag"]}
+
+        def rename(name):
+            return self.api("PATCH", "/users/me", headers=headers, json={**profile, "name": name})
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            edits = list(workers.map(rename, ["Аня", "Анна"]))
+        self.assertEqual(sorted(r.status_code for r in edits), [200, 412])
+        saved = next(r.json()["name"] for r in edits if r.status_code == 200)
+        self.assertEqual(self.api("GET", "/users/me", headers=a).json()["name"], saved)
+
+    def test_chat_order_and_history_cursor(self):
+        first, a = self.account("Anna")
+        second, b = self.account("Boris")
+        for mode in ("NORMAL", "BLIND"):
+            self.reaction(a, second, mode)
+            match = self.reaction(b, first, mode).json()
+            if mode == "NORMAL":
+                chat = match["chat_id"]
+        path = f"/chats/{chat}/messages"
+        with self.db.transaction(write=True) as db:
+            db.executemany(
+                "INSERT INTO messages(chat_id, sender_id, client_message_id, text, sent_at) VALUES (%s,%s,%s,%s,%s)",
+                [(int(chat), int(first), str(uuid4()), str(index), domain.now()) for index in range(32)],
+            )
+        items = self.api("GET", "/chats", headers=b).json()["items"]
+        self.assertEqual([item["mode"] for item in items], ["NORMAL", "BLIND"])
+        self.assertEqual(items[0]["last_message"], "31")
+        self.assertIsNone(items[1]["last_message"])
+        page = self.api("GET", path, headers=b).json()
+        self.assertTrue(page["has_more"])
+        before = page["items"][0]["id"]
+        previous = self.api("GET", path, headers=b, params={"before_message_id": before}).json()
+        self.assertFalse(previous["has_more"])
+        self.assertEqual([item["text"] for item in previous["items"]], ["0", "1"])
 
     def test_blind_photo_grant_revoke_replace_block(self):
         first, a = self.account("Anna")
@@ -262,6 +626,8 @@ class FlowTest(unittest.TestCase):
         })
         self.assertEqual(registration.status_code, 201, registration.text)
         anna = {"Authorization": "Bearer " + registration.json()["access_token"]}
+        email = self.api("GET", "/users/me", headers=anna).json()["email"]
+        self.verify(email, anna)
         draft = self.api("GET", "/users/me", headers=anna)
         self.assertEqual(draft.json()["status"], "ONBOARDING")
         self.assertEqual(draft.json()["completion"], 40)

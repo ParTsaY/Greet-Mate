@@ -1,8 +1,6 @@
 import io
-import json
 import os
 import re
-import sqlite3
 import unicodedata
 from contextlib import asynccontextmanager
 from datetime import date
@@ -20,12 +18,15 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
+from psycopg.errors import UniqueViolation
+from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from . import domain as d
+from . import accounts, daily, domain as d, social
 from .db import Database
 
 Mode = Literal["NORMAL", "BLIND"]
+Action = Literal["LIKE", "PASS"]
 Id = Annotated[int, Field(gt=0, lt=2**63)]
 MAX_UPLOAD = 10 * 1024 * 1024
 PASSWORDS = PasswordHasher()
@@ -37,10 +38,16 @@ api = APIRouter(prefix="/api/v1")
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    @field_validator("*", mode="before")
+    @classmethod
+    def reject_null_byte(cls, value):
+        if isinstance(value, str) and "\x00" in value:
+            raise ValueError("Недопустимый символ в строке")
+        return value
 
-class Credentials(Input):
+
+class EmailAddress(Input):
     email: Annotated[str, Field(max_length=254)]
-    password: Annotated[str, Field(min_length=12, max_length=128)]
 
     @field_validator("email")
     @classmethod
@@ -49,6 +56,27 @@ class Credentials(Input):
         if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or email.endswith(".invalid"):
             raise ValueError("Введите корректный email")
         return email
+
+
+class Credentials(EmailAddress):
+    password: Annotated[str, Field(min_length=12, max_length=128)]
+
+
+class Code(Input):
+    code: Annotated[str, Field(min_length=32, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")]
+
+
+class ResetPassword(Credentials, Code):
+    pass
+
+
+class Visibility(Input):
+    visible: bool
+
+
+class DeleteAccount(Input):
+    confirm: Literal[True]
+    password: Annotated[str, Field(min_length=12, max_length=128)] | None = None
 
 
 class Registration(Credentials):
@@ -88,7 +116,42 @@ class ProfileEdit(Input):
 
 class Reaction(Input):
     mode: Mode
-    action_type: Literal["LIKE", "PASS"]
+    action_type: Action
+
+
+class DailyResponse(Input):
+    action_type: Action
+
+
+class SearchPreferences(Input):
+    city: str | None = None
+    min_age: int = Field(default=18, ge=18, le=99)
+    max_age: int = Field(default=99, ge=18, le=99)
+    tags: list[str] = Field(default_factory=list, max_length=5)
+
+    def checked(self):
+        if self.min_age > self.max_age or any(tag not in d.TAGS for tag in self.tags):
+            d.error(422, "INVALID_FILTER", "Проверьте диапазон возраста и интересы.")
+        if self.city is not None and self.city not in d.CITIES:
+            d.error(422, "INVALID_FILTER", "Выберите город из списка.")
+        return {**self.model_dump(), "tags": list(dict.fromkeys(self.tags))}
+
+
+class FeedFilters(BaseModel):
+    mode: Mode = "NORMAL"
+    min_age: int | None = Field(default=None, ge=18, le=99)
+    max_age: int | None = Field(default=None, ge=18, le=99)
+    tag: str | None = None
+
+    def effective(self, connection, actor):
+        saved = d.search_preferences(connection, actor, self.mode)
+        if self.min_age is not None:
+            saved["min_age"] = self.min_age
+        if self.max_age is not None:
+            saved["max_age"] = self.max_age
+        if self.tag is not None:
+            saved["tags"] = [self.tag]
+        return {"mode": self.mode, **SearchPreferences(**saved).checked()}
 
 
 class Message(Input):
@@ -101,6 +164,19 @@ class Message(Input):
         if not value.strip():
             raise ValueError("Введите сообщение")
         return value
+
+
+class ReadChat(Input):
+    message_id: Id | None = None
+
+
+class ReportMessage(Input):
+    reason: Literal["HARASSMENT", "SPAM", "UNSAFE", "OTHER"]
+    comment: Annotated[str, Field(max_length=500)] = ""
+
+
+class ReviewReport(Input):
+    status: Literal["RESOLVED", "DISMISSED"]
 
 
 class PhotoRequest(Input):
@@ -118,20 +194,37 @@ def get_db(request: Request):
 Db = Annotated[Database, Depends(get_db)]
 
 
-def require_session(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(BEARER)], db: Db):
-    if credentials:
+def require_session(request: Request, credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(BEARER)], db: Db):
+    token = credentials.credentials if credentials else request.cookies.get(accounts.COOKIE)
+    if token:
+        if not credentials and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            origin = request.headers.get("origin")
+            configured = os.getenv("GREET_PUBLIC_ORIGIN", "").rstrip("/")
+            allowed = {str(request.base_url).rstrip("/"), configured} - {""}
+            if request.headers.get("sec-fetch-site") == "cross-site" or (origin and origin not in allowed):
+                d.error(403, "ORIGIN_DENIED", "Запрос с этого сайта не разрешён.")
         with db.transaction() as connection:
-            token_hash = d.digest(credentials.credentials)
+            token_hash = d.digest(token)
             row = connection.execute(
-                "SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>?",
+                "SELECT user_id FROM sessions WHERE token_hash=%s AND expires_at>%s",
                 (token_hash, d.now()),
             ).fetchone()
             if row:
+                expected_actor = request.headers.get("X-Greet-Account")
+                if expected_actor and expected_actor != str(row["user_id"]):
+                    d.error(401, "SESSION_CHANGED", "Аккаунт в этой вкладке сменился. Войдите заново.")
                 return row["user_id"], token_hash
     d.error(401, "AUTH_REQUIRED", "Войдите в аккаунт.")
 
 
 Session = Annotated[tuple[int, str], Depends(require_session)]
+
+
+def session_reply(request, response, session):
+    if request.headers.get("X-Greet-Session") == "cookie":
+        return accounts.set_session_cookie(request, response, session)
+    response.headers["Cache-Control"] = "no-store"
+    return session
 
 
 @api.get("/health")
@@ -147,23 +240,26 @@ def catalog():
 
 
 @api.post("/auth/register", status_code=201)
-def register(form: Registration, db: Db):
+def register(form: Registration, db: Db, request: Request, response: Response):
     if not 18 <= d.years(form.birth_date) <= 99:
         d.error(422, "AGE_NOT_SUPPORTED", "В прототипе доступны знакомства с 18 до 99 лет.")
     password_hash = PASSWORDS.hash(form.password)
     with db.transaction(write=True) as connection:
         try:
             actor = d.create_account(connection, form.birth_date, form.email, password_hash)
-        except sqlite3.IntegrityError:
+        except UniqueViolation:
             d.error(409, "EMAIL_IN_USE", "Аккаунт с этим email уже существует.")
-        return d.session(connection, actor)
+        session = d.session(connection, actor)
+        code = accounts.issue_code(connection, actor, "VERIFY_EMAIL")
+    sent = accounts.deliver_code(db, actor, form.email, "VERIFY_EMAIL", code)
+    return session_reply(request, response, {**session, "email_sent": sent})
 
 
 @api.post("/auth/login")
-def login(form: Credentials, db: Db):
+def login(form: Credentials, db: Db, request: Request, response: Response):
     with db.transaction() as connection:
         account = connection.execute(
-            "SELECT id, password_hash FROM accounts WHERE email = ? AND is_demo = 0", (form.email,)
+            "SELECT id, password_hash FROM accounts WHERE email = %s AND NOT is_demo", (form.email,)
         ).fetchone()
     try:
         PASSWORDS.verify(account["password_hash"] if account else DUMMY_PASSWORD, form.password)
@@ -172,26 +268,92 @@ def login(form: Credentials, db: Db):
     if not account:
         d.error(401, "INVALID_LOGIN", "Проверьте email и пароль.")
     with db.transaction(write=True) as connection:
-        return d.session(connection, account["id"])
+        # A concurrent reset must not issue a session using the old password.
+        current = connection.execute(
+            "SELECT password_hash FROM accounts WHERE id=%s FOR UPDATE", (account["id"],),
+        ).fetchone()
+        if not current or current["password_hash"] != account["password_hash"]:
+            d.error(401, "INVALID_LOGIN", "Проверьте email и пароль.")
+        return session_reply(request, response, d.session(connection, account["id"]))
 
 
 @api.post("/auth/demo", status_code=201)
-def demo(db: Db):
+def demo(db: Db, request: Request, response: Response):
     with db.transaction(write=True) as connection:
-        return d.demo_session(connection)
+        return session_reply(request, response, d.demo_session(connection))
 
 
 @api.post("/auth/logout", status_code=204)
-def logout(auth: Session, db: Db):
+def logout(auth: Session, db: Db, request: Request, response: Response):
     with db.transaction(write=True) as connection:
-        connection.execute("DELETE FROM sessions WHERE token_hash = ?", (auth[1],))
+        connection.execute("DELETE FROM sessions WHERE token_hash = %s", (auth[1],))
+    accounts.discard_session_cookie(request, response)
+    response.status_code = 204
+    return response
+
+
+@api.post("/auth/email/resend")
+def resend_email(auth: Session, db: Db):
+    actor = auth[0]
+    with db.transaction(write=True) as connection:
+        d.lock_accounts(connection, actor)
+        user = d.profile(connection, actor)
+        if d.verified(user):
+            return {"sent": False, "verified": True}
+        code = accounts.issue_code(connection, actor, "VERIFY_EMAIL")
+    if code is None:
+        d.error(429, "CODE_COOLDOWN", "Подождите минуту до повторного запроса.")
+    sent = accounts.deliver_code(db, actor, user["email"], "VERIFY_EMAIL", code)
+    if not sent:
+        d.error(503, "EMAIL_UNAVAILABLE", "Не удалось отправить письмо. Повторите попытку позже.")
+    return {"sent": True, "verified": False}
+
+
+@api.post("/auth/email/verify", status_code=204)
+def verify_email(form: Code, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        d.lock_accounts(connection, auth[0])
+        accounts.consume_code(connection, auth[0], "VERIFY_EMAIL", form.code)
+        connection.execute("UPDATE accounts SET email_verified_at=%s WHERE id=%s", (d.now(), auth[0]))
+    return Response(status_code=204)
+
+
+@api.post("/auth/password-reset/request", status_code=202)
+def request_password_reset(form: EmailAddress, db: Db):
+    with db.transaction(write=True) as connection:
+        account = connection.execute(
+            "SELECT id FROM accounts WHERE email=%s AND NOT is_demo FOR UPDATE", (form.email,),
+        ).fetchone()
+        code = accounts.issue_code(connection, account["id"], "RESET_PASSWORD") if account else None
+    if account:
+        accounts.deliver_code(db, account["id"], form.email, "RESET_PASSWORD", code)
+    return {"accepted": True}
+
+
+@api.post("/auth/password-reset/confirm", status_code=204)
+def confirm_password_reset(form: ResetPassword, db: Db):
+    password_hash = PASSWORDS.hash(form.password)
+    with db.transaction(write=True) as connection:
+        account = connection.execute(
+            "SELECT id FROM accounts WHERE email=%s AND NOT is_demo FOR UPDATE", (form.email,),
+        ).fetchone()
+        if not account:
+            d.error(422, "INVALID_CODE", "Код неверный или истёк. Запросите новый.")
+        actor = account["id"]
+        accounts.consume_code(connection, actor, "RESET_PASSWORD", form.code)
+        connection.execute(
+            "UPDATE accounts SET password_hash=%s, email_verified_at=COALESCE(email_verified_at, %s) WHERE id=%s",
+            (password_hash, d.now(), actor),
+        )
+        connection.execute("DELETE FROM account_codes WHERE user_id=%s AND purpose='VERIFY_EMAIL'", (actor,))
+        connection.execute("DELETE FROM sessions WHERE user_id=%s", (actor,))
     return Response(status_code=204)
 
 
 @api.get("/users/me")
 def me(auth: Session, db: Db, response: Response):
     with db.transaction() as connection:
-        return current_profile(connection, auth[0], response)
+        return current_profile(d.profile(connection, auth[0]), response)
 
 
 @api.patch("/users/me")
@@ -200,71 +362,115 @@ def edit_profile(form: ProfileEdit, auth: Session, db: Db, response: Response,
     if if_match is None:
         d.error(428, "VERSION_REQUIRED", "Сначала обновите анкету.")
     with db.transaction(write=True) as connection:
+        d.lock_accounts(connection, auth[0])
         user = d.profile(connection, auth[0])
         if if_match != f'"{user["version"]}"':
             d.error(412, "PROFILE_CHANGED", "Анкета изменилась. Обновите её и повторите.")
         connection.execute(
-            """UPDATE profiles SET name=?, city=?, goal=?, bio=?, interests=?, avatar=?,
-               version=version+1 WHERE user_id=?""",
-            (form.name, form.city, form.goal, form.bio, json.dumps(form.interests), form.avatar, auth[0]),
+            """UPDATE profiles SET name=%s, city=%s, goal=%s, bio=%s, interests=%s, avatar=%s,
+               version=version+1 WHERE user_id=%s""",
+            (form.name, form.city, form.goal, form.bio, form.interests, form.avatar, auth[0]),
         )
-        return current_profile(connection, auth[0], response)
+        updated = d.profile(connection, auth[0])
+        if (form.goal != user["goal"] or form.city != user["city"]
+                or (d.published(user) and not d.published(updated))):
+            daily.invalidate_profile(connection, auth[0])
+        return current_profile(updated, response)
 
 
-def current_profile(connection, actor, response):
-    user = d.profile(connection, actor)
+def current_profile(user, response):
+    if user is None:
+        d.error(401, "AUTH_REQUIRED", "Войдите в аккаунт.")
     response.headers["ETag"] = f'"{user["version"]}"'
-    return d.self_card(user)
+    response.headers["Cache-Control"] = "no-store"
+    return {**d.self_card(user), "moderator": accounts.is_moderator(user)}
 
 
-def compatible(viewer, other):
-    return viewer["city"] == other["city"] and viewer["goal"] == other["goal"]
+@api.put("/users/me/visibility")
+def update_visibility(form: Visibility, auth: Session, db: Db, response: Response):
+    with db.transaction(write=True) as connection:
+        d.lock_accounts(connection, auth[0])
+        actor = auth[0]
+        changed = connection.execute(
+            "UPDATE profiles SET visible=%s, version=version+1 WHERE user_id=%s AND visible<>%s RETURNING user_id",
+            (form.visible, actor, form.visible),
+        ).fetchone()
+        if changed and not form.visible:
+            daily.invalidate_profile(connection, actor)
+        return current_profile(d.profile(connection, actor), response)
+
+
+@api.delete("/users/me", status_code=204)
+def remove_account(form: DeleteAccount, auth: Session, db: Db, request: Request, response: Response):
+    with db.transaction(write=True) as connection:
+        account = connection.execute(
+            "SELECT password_hash,is_demo FROM accounts WHERE id=%s FOR UPDATE", (auth[0],),
+        ).fetchone()
+        if not account:
+            d.error(401, "AUTH_REQUIRED", "Войдите в аккаунт.")
+        if not account["is_demo"]:
+            try:
+                PASSWORDS.verify(account["password_hash"], form.password or "")
+            except VerifyMismatchError:
+                d.error(403, "INVALID_PASSWORD", "Неверный пароль.")
+        connection.execute("DELETE FROM accounts WHERE id=%s", (auth[0],))
+    accounts.discard_session_cookie(request, response)
+    response.status_code = 204
+    return response
+
+
+@api.get("/users/me/search-preferences/{mode}")
+def get_search_preferences(mode: Mode, auth: Session, db: Db):
+    with db.transaction() as connection:
+        return d.search_preferences(connection, auth[0], mode)
+
+
+@api.put("/users/me/search-preferences/{mode}")
+def update_search_preferences(mode: Mode, form: SearchPreferences, auth: Session, db: Db):
+    preferences = form.checked()
+    with db.transaction(write=True) as connection:
+        d.lock_accounts(connection, auth[0])
+        connection.execute(
+            """INSERT INTO search_preferences VALUES (%s,%s,%s,%s,%s,%s)
+               ON CONFLICT(user_id,mode) DO UPDATE SET city=excluded.city, min_age=excluded.min_age,
+                   max_age=excluded.max_age, tags=excluded.tags""",
+            (auth[0], mode, preferences["city"], preferences["min_age"], preferences["max_age"],
+             preferences["tags"]),
+        )
+    return preferences
 
 
 @api.get("/recommendations")
-def recommendations(
-    auth: Session, db: Db, mode: Mode = "NORMAL",
-    min_age: Annotated[int, Query(ge=18, le=99)] = 18,
-    max_age: Annotated[int, Query(ge=18, le=99)] = 99,
-    tag: str | None = None,
-):
-    if min_age > max_age or (tag is not None and tag not in d.TAGS):
-        d.error(422, "INVALID_FILTER", "Проверьте диапазон возраста и интерес.")
+def recommendations(auth: Session, db: Db, filters: Annotated[FeedFilters, Query()]):
     with db.transaction() as connection:
-        actor = auth[0]
-        viewer = d.profile(connection, actor)
-        if not d.published(viewer):
-            d.error(403, "PROFILE_REQUIRED", "Заполните анкету, чтобы увидеть рекомендации.")
-        ids = connection.execute(
-            """SELECT p.user_id FROM profiles p JOIN accounts a ON p.user_id = a.id
-               WHERE p.city=? AND p.goal=? AND p.user_id<>? AND a.is_demo=?
-                 AND NOT EXISTS (SELECT 1 FROM reactions r WHERE r.actor=? AND r.target=p.user_id
-                       AND r.mode=? AND (r.action='LIKE' OR r.updated_at>?))
-                 AND NOT EXISTS (SELECT 1 FROM chats c WHERE c.mode=? AND
-                       ((c.low_user=? AND c.high_user=p.user_id) OR
-                        (c.high_user=? AND c.low_user=p.user_id)))""",
-            (viewer["city"], viewer["goal"], actor, viewer["is_demo"], actor, mode,
-             d.now() - 30 * d.DAY, mode, actor, actor),
-        ).fetchall()
-        cards = []
-        for row in ids:
-            candidate = d.profile(connection, row["user_id"])
-            if d.can_discover(connection, viewer, candidate, mode):
-                item = d.card(candidate, mode, viewer)
-                if min_age <= item["age"] <= max_age and (not tag or tag in item["interests"]):
-                    cards.append(item)
-        cards.sort(key=lambda item: (
-            -len(item["common_interests"]),
-            d.digest(f'{actor}:{item["id"]}:{d.today().isoformat()}'),
-        ))
-        return {"items": cards[:20], "next_cursor": None}
+        viewer = d.profile(connection, auth[0])
+        cards = d.ranked_cards(connection, viewer, **filters.effective(connection, auth[0]))
+        return {"items": cards, "next_cursor": None}
+
+
+@api.get("/daily-recommendation")
+def daily_recommendation(auth: Session, db: Db, filters: Annotated[FeedFilters, Query()], response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    # First access can issue an offer. Serialize selection and insertion for competing requests.
+    with db.transaction(write=True) as connection:
+        d.lock_accounts(connection, auth[0])
+        return daily.recommendation(connection, auth[0], **filters.effective(connection, auth[0]))
+
+
+@api.post("/daily-recommendation/{offer_id}/response")
+def daily_response(offer_id: Id, form: DailyResponse, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        result = daily.respond(connection, auth[0], offer_id, form.action_type)
+    if result is None:
+        d.error(409, "DAILY_UNAVAILABLE", "Анкета дня больше недоступна.")
+    return result
 
 
 @api.get("/users/{user_id}/profile")
 def public_profile(user_id: Id, auth: Session, db: Db, mode: Mode = "NORMAL"):
     with db.transaction() as connection:
         viewer, target = d.profile(connection, auth[0]), d.profile(connection, user_id)
-        if not d.can_discover(connection, viewer, target, mode) or not compatible(viewer, target):
+        if not d.can_discover(connection, viewer, target, mode) or not d.search_compatible(connection, viewer, target, mode):
             d.error(404, "PROFILE_NOT_FOUND", "Анкета недоступна.")
         return d.card(target, mode, viewer)
 
@@ -274,83 +480,29 @@ def react(user_id: Id, form: Reaction, auth: Session, db: Db):
     actor = auth[0]
     mode, action = form.mode, form.action_type
     with db.transaction(write=True) as connection:
+        d.lock_accounts(connection, actor, user_id)
         viewer, target = d.profile(connection, actor), d.profile(connection, user_id)
-        if not d.can_discover(connection, viewer, target, mode) or not compatible(viewer, target):
+        if not d.can_discover(connection, viewer, target, mode) or not d.search_compatible(connection, viewer, target, mode):
             d.error(404, "PROFILE_NOT_FOUND", "Анкета недоступна.")
-        timestamp = d.now()
-        low, high = d.ordered_pair(actor, user_id)
-        changed = connection.execute(
-            """INSERT INTO reactions VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(actor,target,mode) DO UPDATE SET action=excluded.action, updated_at=excluded.updated_at
-               WHERE reactions.action<>excluded.action OR
-                     (reactions.action='PASS' AND reactions.updated_at <= ?)""",
-            (actor, user_id, mode, action, timestamp, timestamp - 30 * d.DAY),
-        ).rowcount
-        if changed and mode == "BLIND" and action == "LIKE":
-            connection.execute(
-                """INSERT INTO blind_pair_guards VALUES (?, ?, ?)
-                   ON CONFLICT(low_user,high_user) DO UPDATE SET expires_at=excluded.expires_at""",
-                (low, high, timestamp + 30 * d.DAY),
-            )
-        mutual = connection.execute(
-            """SELECT 1 FROM reactions WHERE actor=? AND target=? AND mode=? AND action='LIKE'""",
-            (user_id, actor, mode),
-        ).fetchone()
-        if action == "LIKE" and mutual:
-            connection.execute(
-                """INSERT INTO chats(low_user,high_user,mode) VALUES (?,?,?)
-                   ON CONFLICT(low_user,high_user,mode) DO NOTHING""", (low, high, mode),
-            )
-        chat = connection.execute(
-            "SELECT id, closed_at FROM chats WHERE low_user=? AND high_user=? AND mode=?",
-            (low, high, mode),
-        ).fetchone()
-        chat_id = str(chat["id"]) if action == "LIKE" and chat and chat["closed_at"] is None else None
-        return {"is_match": chat_id is not None, "match_id": chat_id, "chat_id": chat_id}
-
-
-def chat_card(connection, chat, viewer, other):
-    last = connection.execute(
-        "SELECT text, sent_at FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 1", (chat["id"],)
-    ).fetchone()
-    return {
-        "id": str(chat["id"]), "mode": chat["mode"], "closed": chat["closed_at"] is not None,
-        "partner": d.card(other, chat["mode"], viewer),
-        "last_message": last["text"] if last else None,
-        "last_message_at": d.iso(last["sent_at"]) if last else None,
-    }
+        chat_id = d.apply_reaction(connection, actor, user_id, mode, action, d.now(), source="FEED")
+        return d.reaction_result(chat_id)
 
 
 @api.get("/chats")
 @api.get("/matches")
 def chats(auth: Session, db: Db):
-    actor = auth[0]
     with db.transaction() as connection:
-        viewer = d.profile(connection, actor)
-        rows = connection.execute(
-            """SELECT c.* FROM chats c WHERE ? IN (low_user, high_user)
-               ORDER BY (SELECT MAX(m.id) FROM messages m WHERE m.chat_id=c.id) DESC, c.id DESC""",
-            (actor,),
-        ).fetchall()
-        items = []
-        for chat in rows:
-            other = chat["high_user"] if chat["low_user"] == actor else chat["low_user"]
-            card = chat_card(connection, chat, viewer, d.profile(connection, other))
-            if d.blocked(connection, actor, other):
-                card["partner"] = {"id": str(other), "name": "Контакт заблокирован"}
-            items.append(card)
-        return {"items": items, "next_cursor": None}
+        items = social.chat_cards(connection, auth[0])
+        return {"items": items, "next_cursor": None, "unread_count": sum(item["unread_count"] for item in items)}
 
 
 @api.get("/chats/{chat_id}")
 def chat_details(chat_id: Id, auth: Session, db: Db):
-    actor = auth[0]
     with db.transaction() as connection:
-        chat, other = d.get_chat(connection, actor, chat_id)
-        data = chat_card(connection, chat, d.profile(connection, actor), d.profile(connection, other))
-        if d.blocked(connection, actor, other):
-            data["partner"] = {"id": str(other), "name": "Контакт заблокирован"}
-        return data
+        items = social.chat_cards(connection, auth[0], chat_id)
+        if not items:
+            d.error(404, "CHAT_NOT_FOUND", "Чат не найден.")
+        return items[0]
 
 
 def active_chat(connection, actor, chat_id):
@@ -374,10 +526,37 @@ def messages(chat_id: Id, auth: Session, db: Db,
     with db.transaction() as connection:
         d.get_chat(connection, auth[0], chat_id)
         rows = connection.execute(
-            """SELECT * FROM messages WHERE chat_id=? AND (? IS NULL OR id<?)
+            """SELECT * FROM messages WHERE chat_id=%s AND (%s::bigint IS NULL OR id<%s)
                ORDER BY id DESC LIMIT 31""", (chat_id, before_message_id, before_message_id),
         ).fetchall()
         return {"items": [message_data(row) for row in reversed(rows[:30])], "has_more": len(rows) > 30}
+
+
+@api.put("/chats/{chat_id}/read", status_code=204)
+def read_chat(chat_id: Id, form: ReadChat, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        d.get_chat(connection, auth[0], chat_id)
+        social.read_chat(connection, auth[0], chat_id, form.message_id)
+    return Response(status_code=204)
+
+
+@api.get("/notifications")
+def notifications(auth: Session, db: Db, response: Response,
+                  since: Annotated[int | None, Query(ge=0, lt=2**63)] = None):
+    response.headers["Cache-Control"] = "no-store"
+    with db.transaction() as connection:
+        return social.inbox(connection, auth[0], since)
+
+
+@api.put("/notifications/{notification_id}/read", status_code=204)
+def read_notification(notification_id: Id, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        if not connection.execute(
+            """UPDATE notifications SET read_at=COALESCE(read_at, %s) WHERE id=%s AND user_id=%s RETURNING id""",
+            (d.now(), notification_id, auth[0]),
+        ).fetchone():
+            d.error(404, "NOTIFICATION_NOT_FOUND", "Уведомление не найдено.")
+    return Response(status_code=204)
 
 
 @api.post("/chats/{chat_id}/messages", status_code=201)
@@ -385,9 +564,10 @@ def send_message(chat_id: Id, form: Message, auth: Session, db: Db, response: Re
     actor = auth[0]
     client_id = str(form.client_message_id)
     with db.transaction(write=True) as connection:
+        d.lock_chat_users(connection, actor, chat_id)
         d.get_chat(connection, actor, chat_id)
         existing = connection.execute(
-            "SELECT * FROM messages WHERE sender_id=? AND client_message_id=?", (actor, client_id)
+            "SELECT * FROM messages WHERE sender_id=%s AND client_message_id=%s", (actor, client_id)
         ).fetchone()
         if existing:
             if existing["chat_id"] != chat_id or existing["text"] != form.text:
@@ -397,18 +577,20 @@ def send_message(chat_id: Id, form: Message, auth: Session, db: Db, response: Re
         _, other = active_chat(connection, actor, chat_id)
         item = connection.execute(
             """INSERT INTO messages(chat_id,sender_id,client_message_id,text,sent_at)
-               VALUES (?,?,?,?,?) RETURNING *""",
+               VALUES (%s,%s,%s,%s,%s) RETURNING *""",
             (chat_id, actor, client_id, form.text, d.now()),
         ).fetchone()
+        d.notify(connection, other, chat_id, "MESSAGE", item["id"])
         if d.profile(connection, actor)["is_demo"] and not connection.execute(
-            "SELECT 1 FROM messages WHERE chat_id=? AND sender_id=?", (chat_id, other)
+            "SELECT 1 FROM messages WHERE chat_id=%s AND sender_id=%s", (chat_id, other)
         ).fetchone():
-            connection.execute(
+            reply = connection.execute(
                 """INSERT INTO messages(chat_id,sender_id,client_message_id,text,sent_at)
-                   VALUES (?,?,?,?,?)""",
+                   VALUES (%s,%s,%s,%s,%s) RETURNING id""",
                 (chat_id, other, f"demo-{item['id']}",
                  "Привет! Рада знакомству 👋 Чем любишь заниматься на выходных?", d.now()),
-            )
+            ).fetchone()
+            d.notify(connection, actor, chat_id, "MESSAGE", reply["id"])
         return message_data(item)
 
 
@@ -423,11 +605,37 @@ def suggestions(chat_id: Id, auth: Session, db: Db):
         return {"items": texts or ["Привет! Как тебе нравится проводить выходные?"]}
 
 
+@api.post("/messages/{message_id}/report")
+def report_message(message_id: Id, form: ReportMessage, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        return social.report_message(connection, auth[0], message_id, form.reason, form.comment)
+
+
+def require_moderator(connection, actor):
+    if not accounts.is_moderator(d.profile(connection, actor)):
+        d.error(403, "MODERATOR_REQUIRED", "Доступно только модераторам.")
+
+
+@api.get("/moderation/reports")
+def moderation_queue(auth: Session, db: Db, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    with db.transaction() as connection:
+        require_moderator(connection, auth[0])
+        return social.moderation_queue(connection)
+
+
+@api.patch("/moderation/reports/{report_id}")
+def review_report(report_id: Id, form: ReviewReport, auth: Session, db: Db):
+    with db.transaction(write=True) as connection:
+        require_moderator(connection, auth[0])
+        return social.review_report(connection, auth[0], report_id, form.status)
+
+
 def close_chats(connection, ids):
-    connection.executemany("UPDATE chats SET closed_at=COALESCE(closed_at, ?) WHERE id=?",
+    connection.executemany("UPDATE chats SET closed_at=COALESCE(closed_at, %s) WHERE id=%s",
                            [(d.now(), chat_id) for chat_id in ids])
     connection.executemany(
-        """UPDATE photo_requests SET status='REVOKED', resolved_at=? WHERE chat_id=?
+        """UPDATE photo_requests SET status='REVOKED', resolved_at=%s WHERE chat_id=%s
            AND status IN ('PENDING','APPROVED')""", [(d.now(), chat_id) for chat_id in ids],
     )
 
@@ -435,7 +643,7 @@ def close_chats(connection, ids):
 @api.delete("/matches/{chat_id}", status_code=204)
 def close_chat(chat_id: Id, auth: Session, db: Db):
     with db.transaction(write=True) as connection:
-        d.get_chat(connection, auth[0], chat_id)
+        d.lock_chat_users(connection, auth[0], chat_id)
         close_chats(connection, [chat_id])
     return Response(status_code=204)
 
@@ -444,13 +652,14 @@ def close_chat(chat_id: Id, auth: Session, db: Db):
 def block(user_id: Id, auth: Session, db: Db):
     actor = auth[0]
     with db.transaction(write=True) as connection:
+        d.lock_accounts(connection, actor, user_id)
         target = d.profile(connection, user_id)
         if actor == user_id or not target or not d.same_audience(d.profile(connection, actor), target):
             d.error(404, "PROFILE_NOT_FOUND", "Анкета недоступна.")
-        connection.execute("INSERT OR IGNORE INTO blocks VALUES (?,?,?)", (actor, user_id, d.now()))
+        connection.execute("INSERT INTO blocks VALUES (%s,%s,%s) ON CONFLICT DO NOTHING", (actor, user_id, d.now()))
         low, high = d.ordered_pair(actor, user_id)
         ids = connection.execute(
-            "SELECT id FROM chats WHERE low_user=? AND high_user=?", (low, high)
+            "SELECT id FROM chats WHERE low_user=%s AND high_user=%s", (low, high)
         ).fetchall()
         close_chats(connection, [row["id"] for row in ids])
     return Response(status_code=204)
@@ -481,16 +690,17 @@ async def put_photo(auth: Session, db: Db, file: Annotated[UploadFile, File()]):
 
 def replace_photo(db, owner, image):
     with db.transaction(write=True) as connection:
-        connection.execute("DELETE FROM photos WHERE owner_id=?", (owner,))
+        d.lock_accounts(connection, owner)
+        connection.execute("DELETE FROM photos WHERE owner_id=%s", (owner,))
         connection.execute(
-            """UPDATE photo_requests SET status='REVOKED', resolved_at=?
-               WHERE owner=? AND status IN ('PENDING','APPROVED')""", (d.now(), owner)
+            """UPDATE photo_requests SET status='REVOKED', resolved_at=%s
+               WHERE owner=%s AND status IN ('PENDING','APPROVED')""", (d.now(), owner)
         )
         if image is None:
             return
         photo_id = connection.execute(
-            "INSERT INTO photos(owner_id,image) VALUES (?,?)", (owner, image)
-        ).lastrowid
+            "INSERT INTO photos(owner_id,image) VALUES (%s,%s) RETURNING id", (owner, image)
+        ).fetchone()["id"]
         return {"id": str(photo_id)}
 
 
@@ -504,7 +714,7 @@ def delete_photo(auth: Session, db: Db):
 def get_photo(photo_id: Id, auth: Session, db: Db, mode: Mode = "NORMAL", chat_id: Id | None = None):
     actor = auth[0]
     with db.transaction() as connection:
-        row = connection.execute("SELECT * FROM photos WHERE id=?", (photo_id,)).fetchone()
+        row = connection.execute("SELECT * FROM photos WHERE id=%s", (photo_id,)).fetchone()
         if row and photo_access(connection, actor, row["owner_id"], photo_id, mode, chat_id):
             return Response(row["image"], media_type="image/jpeg",
                             headers={"Cache-Control": "private, no-store", "Vary": "Authorization",
@@ -520,16 +730,16 @@ def photo_access(connection, actor, owner, photo_id, mode, chat_id):
     if mode == "BLIND":
         return bool(connection.execute(
             """SELECT 1 FROM photo_requests r JOIN chats c ON c.id=r.chat_id
-               WHERE r.requester=? AND r.owner=? AND r.photo_id=? AND r.chat_id=?
+               WHERE r.requester=%s AND r.owner=%s AND r.photo_id=%s AND r.chat_id=%s
                  AND r.status='APPROVED' AND c.mode='BLIND' AND c.closed_at IS NULL""",
             (actor, owner, photo_id, chat_id),
         ).fetchone())
     viewer, target = d.profile(connection, actor), d.profile(connection, owner)
-    if d.can_discover(connection, viewer, target, "NORMAL") and compatible(viewer, target):
+    if d.can_discover(connection, viewer, target, "NORMAL") and d.search_compatible(connection, viewer, target, "NORMAL"):
         return True
     low, high = d.ordered_pair(actor, owner)
     return bool(connection.execute(
-        """SELECT 1 FROM chats WHERE low_user=? AND high_user=? AND
+        """SELECT 1 FROM chats WHERE low_user=%s AND high_user=%s AND
            mode='NORMAL' AND closed_at IS NULL""", (low, high),
     ).fetchone())
 
@@ -547,7 +757,7 @@ def list_photo_requests(chat_id: Id, auth: Session, db: Db):
     with db.transaction() as connection:
         d.get_chat(connection, auth[0], chat_id)
         rows = connection.execute(
-            "SELECT * FROM photo_requests WHERE chat_id=? ORDER BY id DESC", (chat_id,)
+            "SELECT * FROM photo_requests WHERE chat_id=%s ORDER BY id DESC", (chat_id,)
         ).fetchall()
         return {"items": [photo_request_data(row, auth[0]) for row in rows]}
 
@@ -556,6 +766,7 @@ def list_photo_requests(chat_id: Id, auth: Session, db: Db):
 def request_photo(chat_id: Id, form: PhotoRequest, auth: Session, db: Db, response: Response):
     actor = auth[0]
     with db.transaction(write=True) as connection:
+        d.lock_chat_users(connection, actor, chat_id)
         chat, owner = active_chat(connection, actor, chat_id)
         if chat["mode"] != "BLIND" or owner != form.owner_user_id:
             d.error(404, "PHOTO_REQUEST_NOT_FOUND", "Запрос фото недоступен.")
@@ -563,7 +774,7 @@ def request_photo(chat_id: Id, form: PhotoRequest, auth: Session, db: Db, respon
         if not photo_id:
             d.error(409, "NO_PHOTO", "У собеседника нет фотографии.")
         last = connection.execute(
-            """SELECT * FROM photo_requests WHERE chat_id=? AND requester=? AND photo_id=?
+            """SELECT * FROM photo_requests WHERE chat_id=%s AND requester=%s AND photo_id=%s
                ORDER BY id DESC LIMIT 1""", (chat_id, actor, photo_id),
         ).fetchone()
         if last:
@@ -575,12 +786,12 @@ def request_photo(chat_id: Id, form: PhotoRequest, auth: Session, db: Db, respon
                 d.error(409, "PHOTO_COOLDOWN", "Повторить запрос можно через сутки после отказа.")
             if previous == "EXPIRED":
                 connection.execute(
-                    "UPDATE photo_requests SET status='REVOKED', resolved_at=? WHERE id=?",
+                    "UPDATE photo_requests SET status='REVOKED', resolved_at=%s WHERE id=%s",
                     (d.now(), last["id"]),
                 )
         row = connection.execute(
             """INSERT INTO photo_requests(chat_id,requester,owner,photo_id,status,created_at)
-               VALUES (?,?,?,?,'PENDING',?) RETURNING *""",
+               VALUES (%s,%s,%s,%s,'PENDING',%s) RETURNING *""",
             (chat_id, actor, owner, photo_id, d.now()),
         ).fetchone()
         return photo_request_data(row, actor)
@@ -590,8 +801,9 @@ def request_photo(chat_id: Id, form: PhotoRequest, auth: Session, db: Db, respon
 def decide_photo(request_id: Id, form: PhotoDecision, auth: Session, db: Db):
     actor = auth[0]
     with db.transaction(write=True) as connection:
+        d.lock_accounts(connection, actor)
         row = connection.execute(
-            "SELECT * FROM photo_requests WHERE id=? AND owner=?", (request_id, actor)
+            "SELECT * FROM photo_requests WHERE id=%s AND owner=%s", (request_id, actor)
         ).fetchone()
         if not row:
             d.error(404, "PHOTO_REQUEST_NOT_FOUND", "Запрос фото недоступен.")
@@ -603,19 +815,23 @@ def decide_photo(request_id: Id, form: PhotoDecision, auth: Session, db: Db):
         if previous != required or row["photo_id"] != d.profile(connection, actor)["photo_id"]:
             d.error(409, "PHOTO_REQUEST_INACTIVE", "Запрос уже закрыт.")
         updated = connection.execute(
-            "UPDATE photo_requests SET status=?, resolved_at=? WHERE id=? RETURNING *",
+            "UPDATE photo_requests SET status=%s, resolved_at=%s WHERE id=%s RETURNING *",
             (form.status, d.now(), request_id),
         ).fetchone()
         return photo_request_data(updated, actor)
 
 
-def create_app(path=None):
-    db = Database(path)
+def create_app(dsn=None):
+    db = Database(dsn)
 
     @asynccontextmanager
     async def startup(_app):
-        await run_in_threadpool(db.migrate)
-        yield
+        try:
+            await run_in_threadpool(db.open)
+            await run_in_threadpool(db.migrate)
+            yield
+        finally:
+            await run_in_threadpool(db.close)
 
     application = FastAPI(title="Greet & Mate Prototype", version="0.1.0", lifespan=startup)
     application.state.db = db
@@ -623,8 +839,13 @@ def create_app(path=None):
     if cors_origins:
         application.add_middleware(CORSMiddleware, allow_origins=cors_origins,
                                    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-                                   allow_headers=["Authorization", "Content-Type", "If-Match"],
+                                   allow_headers=["Authorization", "Content-Type", "If-Match",
+                                                  "X-Greet-Account", "X-Greet-Session"],
                                    expose_headers=["ETag"])
+
+    @application.exception_handler(PoolTimeout)
+    async def database_busy(_request: Request, _error: PoolTimeout):
+        return JSONResponse({"detail": {"message": "База данных занята. Повторите попытку."}}, status_code=503)
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(_request: Request, error: RequestValidationError):

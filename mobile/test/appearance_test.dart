@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:greet_mate/appearance.dart';
@@ -51,6 +52,10 @@ void main() {
     addTearDown(tester.view.reset);
     SharedPreferences.setMockInitialValues({});
     await appearance.load();
+    const channel = MethodChannel('greet/platform');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     await tester.pumpWidget(const GreetMateApp());
     await tester.pumpAndSettle();
     await tester.tap(find.byType(AppearanceButton));

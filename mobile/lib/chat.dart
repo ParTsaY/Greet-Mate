@@ -1,11 +1,14 @@
 import 'dart:async';
+
 import 'package:collection/collection.dart';
 
 import 'package:material_ui/material_ui.dart';
+
 import 'appearance.dart';
 
 import 'api.dart';
 import 'design.dart';
+import 'inbox.dart';
 import 'orbit.dart';
 
 class MatchesTab extends StatefulWidget {
@@ -208,11 +211,12 @@ class _MatchesTabState extends State<MatchesTab> {
                           ),
                         ),
                       ),
-                      trailing: const Icon(Icons.chevron_right),
+                      trailing: (chat['unread_count'] as int? ?? 0) > 0
+                          ? Badge.count(count: chat['unread_count'] as int)
+                          : const Icon(Icons.chevron_right),
                       onTap: () async {
-                        await Navigator.of(
-                          context,
-                        ).pushNamed('/chat', arguments: chat['id']);
+                        await Navigator.of(context)
+                            .pushNamed('/chat', arguments: chat['id']);
                         if (mounted) _load();
                       },
                     ),
@@ -259,6 +263,9 @@ class _ChatPageState extends State<ChatPage> {
   bool _sending = false;
   bool _acting = false;
   bool _suggestionsLoaded = false;
+  bool _markingRead = false;
+  bool _markedRead = false;
+  String? _readThrough;
   ({String id, String text})? _pending;
   String? _sendError;
   String? _recentMessage;
@@ -271,6 +278,7 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_markVisibleRead);
     _sync();
     _timer = Timer.periodic(const Duration(seconds: 3), (_) => _sync());
   }
@@ -335,9 +343,9 @@ class _ChatPageState extends State<ChatPage> {
         _error = null;
         _messages = merged.values.toList()
           ..sort(
-            (a, b) => int.parse(
-              a['id'] as String,
-            ).compareTo(int.parse(b['id'] as String)),
+            (a, b) =>
+                int.parse(a['id'] as String)
+                    .compareTo(int.parse(b['id'] as String)),
           );
         if (animateArrival && previousLast != _messages.lastOrNull?['id']) {
           _recentMessage = _messages.lastOrNull?['id'] as String?;
@@ -350,6 +358,7 @@ class _ChatPageState extends State<ChatPage> {
         }
       });
       if (changed && scrollToBottom) _scrollDown();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _markVisibleRead());
     } catch (error) {
       if (mounted) setState(() => _error = error);
     } finally {
@@ -362,6 +371,31 @@ class _ChatPageState extends State<ChatPage> {
       _scroll.jumpTo(_scroll.position.maxScrollExtent);
     }
   });
+
+  Future<void> _markVisibleRead() async {
+    if (!mounted ||
+        _chat == null ||
+        _markingRead ||
+        ModalRoute.isCurrentOf(context) != true) {
+      return;
+    }
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    if (_scroll.hasClients && _scroll.position.extentAfter > 32) return;
+    final last = _messages.lastOrNull?['id'] as String?;
+    if (_markedRead && last == _readThrough) return;
+    _markingRead = true;
+    try {
+      await widget.api.call('PUT', '$_path/read', body: {'message_id': last});
+      _readThrough = last;
+      _markedRead = true;
+    } catch (_) {
+      // The next successful sync retries the read marker.
+    } finally {
+      _markingRead = false;
+    }
+  }
 
   Future<void> _older() async {
     if (_loadingOlder || _messages.isEmpty) return;
@@ -599,8 +633,7 @@ class _ChatPageState extends State<ChatPage> {
                                 const StatusPanel(
                                   icon: Icons.auto_awesome_outlined,
                                   title: 'Время сказать «привет»',
-                                  description:
-                                      'Вы понравились друг другу. Начните разговор.',
+                                  description: 'Вы понравились друг другу. Начните разговор.',
                                 ),
                               if (!_closed && _messages.isEmpty)
                                 for (final suggestion in _suggestions)
@@ -706,7 +739,17 @@ class _ChatPageState extends State<ChatPage> {
                     color: colors.onPrimary,
                     semanticLabel: 'Отправлено',
                   ),
-                ],
+                ] else
+                  IconButton(
+                    onPressed: () => _report(message),
+                    icon: const Icon(Icons.flag_outlined, size: 16),
+                    tooltip: 'Пожаловаться на сообщение',
+                    constraints: const BoxConstraints.tightFor(
+                      width: 40,
+                      height: 36,
+                    ),
+                    padding: EdgeInsets.zero,
+                  ),
               ],
             ),
           ],
@@ -731,6 +774,64 @@ class _ChatPageState extends State<ChatPage> {
         ),
       ),
     );
+  }
+
+  Future<void> _report(Json message) async {
+    var reason = reportReasons.keys.first;
+    var comment = '';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Жалоба на сообщение'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DropdownButtonFormField<String>(
+              initialValue: reason,
+              decoration: const InputDecoration(labelText: 'Причина'),
+              isExpanded: true,
+              items: [
+                for (final item in reportReasons.entries)
+                  DropdownMenuItem(value: item.key, child: Text(item.value)),
+              ],
+              onChanged: (value) => reason = value ?? reason,
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              decoration: const InputDecoration(
+                labelText: 'Комментарий (необязательно)',
+              ),
+              maxLength: 500,
+              onChanged: (value) => comment = value,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Отправить жалобу'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    try {
+      await widget.api.call(
+        'POST',
+        '/messages/${message['id']}/report',
+        body: {'reason': reason, 'comment': comment},
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('Жалоба принята.')));
+      }
+    } catch (error) {
+      if (mounted) showError(context, error);
+    }
   }
 
   void _useSuggestion(String suggestion) {

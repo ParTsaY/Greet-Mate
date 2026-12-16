@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:greet_mate/api.dart';
@@ -18,6 +19,9 @@ class _Feed extends Api {
     Map<String, String>? query,
     bool versioned = false,
   }) async {
+    if (path.startsWith("/users/me/search-preferences/")) {
+      return {"min_age": 18, "max_age": 99, "tags": <String>[]};
+    }
     if (path == '/recommendations') {
       return {
         'items': [

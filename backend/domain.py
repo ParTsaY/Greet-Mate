@@ -1,5 +1,4 @@
 import hashlib
-import json
 import secrets
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -10,6 +9,7 @@ from fastapi import HTTPException
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 DAY = 86400
+SESSION_LIFETIME = 30 * DAY
 CONSENT_VERSION = "prototype-1"
 GOALS = {
     "COMMUNICATION": "Общение",
@@ -66,31 +66,49 @@ def digest(token):
 def session(db, user_id):
     token = secrets.token_urlsafe(32)
     db.execute(
-        "INSERT INTO sessions VALUES (?, ?, ?)", (digest(token), user_id, now() + DAY)
+        "INSERT INTO sessions VALUES (%s, %s, %s)", (digest(token), user_id, now() + SESSION_LIFETIME)
     )
-    return {"access_token": token, "expires_in": DAY}
+    return {"access_token": token, "expires_in": SESSION_LIFETIME}
 
 
 def profile(db, user_id):
     return db.execute(
-        """SELECT p.*, a.birth_date, a.email, a.is_demo, f.id AS photo_id
-           FROM profiles p JOIN accounts a ON a.id = p.user_id
-           LEFT JOIN photos f ON f.owner_id = a.id WHERE p.user_id = ?""",
+        "SELECT * FROM profile_details WHERE user_id = %s",
         (user_id,),
     ).fetchone()
 
 
+def verified(p):
+    return bool(p and (p["is_demo"] or p["email_verified_at"] is not None))
+
+
 def published(p):
     return bool(
-        p and years(p["birth_date"]) >= 18 and len(p["name"]) >= 2
+        verified(p) and p["visible"] and years(p["birth_date"]) >= 18 and len(p["name"]) >= 2
         and p["city"] in CITIES and len(p["bio"]) >= 20
-        and len(json.loads(p["interests"])) >= 3
+        and len(p["interests"]) >= 3
     )
+
+
+def lock_accounts(db, actor, *others):
+    # Always lock both participants in ID order, even for reciprocal actions.
+    # NO KEY UPDATE allows independent foreign-key checks to proceed.
+    locked = db.execute(
+        "SELECT id FROM accounts WHERE id = ANY(%s::bigint[]) ORDER BY id FOR NO KEY UPDATE",
+        ([actor, *others],),
+    ).fetchall()
+    if not any(row["id"] == actor for row in locked):
+        error(401, "AUTH_REQUIRED", "Войдите в аккаунт.")
+
+
+def lock_chat_users(db, actor, chat_id):
+    _, partner = get_chat(db, actor, chat_id)
+    lock_accounts(db, actor, partner)
 
 
 def get_chat(db, actor, chat_id):
     row = db.execute(
-        "SELECT * FROM chats WHERE id = ? AND ? IN (low_user, high_user)",
+        "SELECT * FROM chats WHERE id = %s AND %s IN (low_user, high_user)",
         (chat_id, actor),
     ).fetchone()
     if not row:
@@ -105,25 +123,14 @@ def ordered_pair(actor, target):
 
 def blocked(db, actor, target):
     return db.execute(
-        """SELECT 1 FROM blocks WHERE (actor = ? AND target = ?) OR
-           (actor = ? AND target = ?)""", (actor, target, target, actor)
-    ).fetchone() is not None
+        "SELECT pair_blocked(%s, %s) AS blocked", (actor, target),
+    ).fetchone()["blocked"]
 
 
 def guard(db, actor, target):
-    low, high = ordered_pair(actor, target)
-    existing = db.execute(
-        """SELECT mode, closed_at FROM chats WHERE low_user = ? AND high_user = ?""",
-        (low, high),
-    ).fetchall()
-    if any(chat["mode"] == "NORMAL" for chat in existing):
-        return False
-    if any(chat["mode"] == "BLIND" and chat["closed_at"] is None for chat in existing):
-        return True
     return db.execute(
-        "SELECT 1 FROM blind_pair_guards WHERE low_user=? AND high_user=? AND expires_at>?",
-        (low, high, now()),
-    ).fetchone() is not None
+        "SELECT blind_guarded(%s, %s, %s) AS guarded", (actor, target, now()),
+    ).fetchone()["guarded"]
 
 
 def can_discover(db, viewer, candidate, mode):
@@ -135,9 +142,117 @@ def can_discover(db, viewer, candidate, mode):
     )
 
 
+def search_preferences(db, actor, mode):
+    row = db.execute(
+        "SELECT city,min_age,max_age,tags FROM search_preferences WHERE user_id=%s AND mode=%s",
+        (actor, mode),
+    ).fetchone()
+    if row:
+        return row
+    return {"city": None, "min_age": 18, "max_age": 99, "tags": []}
+
+
+def compatible(viewer, other, city=None):
+    return (city or viewer["city"]) == other["city"] and viewer["goal"] == other["goal"]
+
+
+def search_compatible(db, viewer, other, mode):
+    return compatible(viewer, other, search_preferences(db, viewer["user_id"], mode)["city"])
+
+
+def ranked_cards(db, viewer, mode, min_age, max_age, tags, city=None):
+    if not published(viewer):
+        error(403, "PROFILE_REQUIRED", "Заполните анкету, чтобы увидеть рекомендации.")
+    timestamp = now()
+    day = today()
+    candidates = db.execute(
+        """SELECT p.* FROM profile_details p
+           WHERE p.city=%(city)s AND p.goal=%(goal)s AND p.user_id<>%(actor)s
+             AND p.is_demo=%(demo)s AND (NOT p.is_demo OR split_part(p.email, '.', 1)=%(group)s)
+             AND (p.is_demo OR p.email_verified_at IS NOT NULL) AND p.visible
+             AND length(p.name)>=2 AND length(p.bio)>=20 AND cardinality(p.interests)>=3
+             AND extract(year FROM age(%(day)s::date, p.birth_date))
+                 BETWEEN %(min_age)s AND %(max_age)s
+             AND (cardinality(%(tags)s::text[])=0 OR p.interests && %(tags)s::text[])
+             AND NOT pair_blocked(%(actor)s, p.user_id)
+             AND (%(mode)s<>'NORMAL' OR NOT blind_guarded(%(actor)s, p.user_id, %(now)s))
+             AND NOT EXISTS (
+                 SELECT 1 FROM reactions r WHERE r.actor=%(actor)s AND r.target=p.user_id
+                   AND r.mode=%(mode)s AND (r.action='LIKE' OR r.updated_at>%(cutoff)s)
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM chats c WHERE c.mode=%(mode)s
+                   AND c.low_user=least(%(actor)s, p.user_id) AND c.high_user=greatest(%(actor)s, p.user_id)
+             )
+           ORDER BY (SELECT count(*) FROM unnest(p.interests) AS tag
+                     WHERE tag=ANY(%(interests)s::text[])) DESC,
+                    sha256(convert_to(%(actor)s::text || ':' || p.user_id::text || ':' || %(seed)s, 'UTF8'))
+           LIMIT 20""",
+        {
+            "city": city or viewer["city"], "goal": viewer["goal"], "actor": viewer["user_id"],
+            "demo": viewer["is_demo"], "group": viewer["email"].split(".")[0] if viewer["is_demo"] else "",
+            "mode": mode, "day": day, "seed": day.isoformat(), "min_age": min_age, "max_age": max_age,
+            "tags": tags, "interests": viewer["interests"], "now": timestamp, "cutoff": timestamp - 30 * DAY,
+        },
+    ).fetchall()
+    return [card(candidate, mode, viewer) for candidate in candidates]
+
+
+def reaction_result(chat_id):
+    result_id = str(chat_id) if chat_id is not None else None
+    return {"is_match": result_id is not None, "match_id": result_id, "chat_id": result_id}
+
+
+def notify(db, user_id, chat_id, kind, message_id=None):
+    db.execute(
+        "INSERT INTO notifications(user_id,chat_id,kind,message_id,created_at) VALUES (%s,%s,%s,%s,%s)",
+        (user_id, chat_id, kind, message_id, now()),
+    )
+
+
+def apply_reaction(db, actor, target, mode, action, timestamp, *, source):
+    low, high = ordered_pair(actor, target)
+    changed = db.execute(
+        """INSERT INTO reactions(actor,target,mode,action,updated_at,source) VALUES (%s,%s,%s,%s,%s,%s)
+           ON CONFLICT(actor,target,mode) DO UPDATE SET action=excluded.action,
+               updated_at=excluded.updated_at, source=excluded.source
+           WHERE reactions.action<>excluded.action OR
+                 (excluded.source='DAILY' AND reactions.source<>'DAILY') OR
+                 (reactions.action='PASS' AND reactions.updated_at <= %s)""",
+        (actor, target, mode, action, timestamp, source, timestamp - 30 * DAY),
+    ).rowcount
+    if changed and mode == "BLIND" and action == "LIKE":
+        db.execute(
+            """INSERT INTO blind_pair_guards VALUES (%s, %s, %s)
+               ON CONFLICT(low_user,high_user) DO UPDATE SET expires_at=excluded.expires_at""",
+            (low, high, timestamp + 30 * DAY),
+        )
+    if action != "LIKE":
+        return None
+
+    mutual = db.execute(
+        "SELECT 1 FROM reactions WHERE actor=%s AND target=%s AND mode=%s AND action='LIKE'",
+        (target, actor, mode),
+    ).fetchone()
+    if mutual:
+        created = db.execute(
+            """INSERT INTO chats(low_user,high_user,mode) VALUES (%s,%s,%s)
+               ON CONFLICT(low_user,high_user,mode) DO NOTHING RETURNING id""",
+            (low, high, mode),
+        ).fetchone()
+        if created:
+            notify(db, actor, created["id"], "MATCH")
+            notify(db, target, created["id"], "MATCH")
+    chat = db.execute(
+        "SELECT id FROM chats WHERE low_user=%s AND high_user=%s AND mode=%s AND closed_at IS NULL",
+        (low, high, mode),
+    ).fetchone()
+    return chat["id"] if chat else None
+
+
 def card(p, mode, viewer=None):
-    interests = json.loads(p["interests"])
-    common = set(json.loads(viewer["interests"])) if viewer is not None else set()
+    interests = p["interests"]
+    common = set(viewer["interests"]) if viewer is not None else set()
     data = {
         "id": str(p["user_id"]),
         "name": p["name"],
@@ -164,10 +279,19 @@ def self_card(p):
         incomplete.append("bio")
     if len(data["interests"]) < 3:
         incomplete.append("interests")
+    status = "ONBOARDING"
+    if not verified(p):
+        status = "EMAIL_UNVERIFIED"
+    elif not p["visible"]:
+        status = "PAUSED"
+    elif published(p):
+        status = "ACTIVE"
     data.update(
-        birth_date=p["birth_date"],
-        status="ACTIVE" if published(p) else "ONBOARDING",
+        birth_date=p["birth_date"].isoformat(),
+        status=status,
         email=p["email"],
+        email_verified=verified(p),
+        visible=bool(p["visible"]),
         demo=bool(p["is_demo"]),
         completion=40 + 10 * ("name" not in incomplete) + 10 * ("city" not in incomplete)
         + 15 * ("bio" not in incomplete) + 15 * ("interests" not in incomplete),
@@ -179,10 +303,10 @@ def self_card(p):
 def create_account(db, birth, email, password_hash, demo=False):
     user_id = db.execute(
         """INSERT INTO accounts(email, password_hash, birth_date, consent_version, consent_at, is_demo)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (email, password_hash, birth.isoformat(), CONSENT_VERSION, now(), int(demo)),
-    ).lastrowid
-    db.execute("INSERT INTO profiles(user_id) VALUES (?)", (user_id,))
+           VALUES (%s, %s, %s, %s, %s, %s) RETURNING id""",
+        (email, password_hash, birth, CONSENT_VERSION, now(), demo),
+    ).fetchone()["id"]
+    db.execute("INSERT INTO profiles(user_id) VALUES (%s)", (user_id,))
     return user_id
 
 
@@ -196,24 +320,24 @@ def demo_session(db):
 
     viewer = create_account(db, adult_birth(22), f"{group}.viewer@demo.invalid", None, demo=True)
     db.execute(
-        """UPDATE profiles SET name = 'Женя', city = ?, bio = ?, interests = ?,
-           avatar = 'peach' WHERE user_id = ?""",
+        """UPDATE profiles SET name = 'Женя', city = %s, bio = %s, interests = %s,
+           avatar = 'peach' WHERE user_id = %s""",
         (CITIES[0], "Люблю кино, дизайн и тёплые разговоры за чашкой кофе.",
-         json.dumps(["Кино", "Кофе", "Дизайн", "Музыка"]), viewer),
+         ["Кино", "Кофе", "Дизайн", "Музыка"], viewer),
     )
     for index, (name, age, avatar, interests, bio) in enumerate(DEMO_PEOPLE):
         candidate = create_account(db, adult_birth(age), f"{group}.{index}@demo.invalid", None, demo=True)
         db.execute(
-            "UPDATE profiles SET name=?, city=?, bio=?, interests=?, avatar=? WHERE user_id=?",
-            (name, CITIES[0], bio, json.dumps(interests), avatar, candidate),
+            "UPDATE profiles SET name=%s, city=%s, bio=%s, interests=%s, avatar=%s WHERE user_id=%s",
+            (name, CITIES[0], bio, list(interests), avatar, candidate),
         )
         photo_name = ("lera", "misha", "anya", "sasha")[index]
         db.execute(
-            "INSERT INTO photos(owner_id,image) VALUES (?,?)",
+            "INSERT INTO photos(owner_id,image) VALUES (%s,%s)",
             (candidate, (DEMO_PHOTOS / f"{photo_name}.jpg").read_bytes()),
         )
         db.executemany(
-            "INSERT INTO reactions VALUES (?, ?, ?, 'LIKE', ?)",
+            "INSERT INTO reactions(actor,target,mode,action,updated_at) VALUES (%s, %s, %s, 'LIKE', %s)",
             [(candidate, viewer, mode, now()) for mode in ("NORMAL", "BLIND")],
         )
     return session(db, viewer)

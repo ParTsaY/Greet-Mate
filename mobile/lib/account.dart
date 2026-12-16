@@ -1,9 +1,13 @@
 import 'package:material_ui/material_ui.dart';
+
 import 'appearance.dart';
+
 import 'package:image_picker/image_picker.dart';
 
+import 'account_security.dart';
 import 'api.dart';
 import 'design.dart';
+import 'inbox.dart';
 import 'orbit.dart';
 
 class WelcomePage extends StatefulWidget {
@@ -143,9 +147,8 @@ class _WelcomePageState extends State<WelcomePage> {
                                   hintText: 'ГГГГ-ММ-ДД',
                                 ),
                                 validator: (value) =>
-                                    RegExp(
-                                      r'^\d{4}-\d{2}-\d{2}$',
-                                    ).hasMatch(value?.trim() ?? '')
+                                    RegExp(r'^\d{4}-\d{2}-\d{2}$')
+                                        .hasMatch(value?.trim() ?? '')
                                     ? null
                                     : 'Укажите дату в формате ГГГГ-ММ-ДД',
                               ),
@@ -212,6 +215,34 @@ class _WelcomePageState extends State<WelcomePage> {
                                     : 'Создать аккаунт',
                               ),
                             ),
+                            if (!_register)
+                              TextButton(
+                                onPressed: _busy
+                                    ? null
+                                    : () async {
+                                        final reset =
+                                            await Navigator.of(context)
+                                                .push<bool>(
+                                                  MaterialPageRoute(
+                                                    builder: (_) =>
+                                                        ResetPasswordPage(
+                                                          api: widget.api,
+                                                        ),
+                                                  ),
+                                                );
+                                        if (context.mounted && reset == true) {
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(
+                                                const SnackBar(
+                                                  content: Text(
+                                                    'Пароль изменён. Войдите с новым паролем.',
+                                                  ),
+                                                ),
+                                              );
+                                        }
+                                      },
+                                child: const Text('Забыли пароль?'),
+                              ),
                           ],
                         ),
                       ),
@@ -325,12 +356,14 @@ class ProfileTab extends StatefulWidget {
     required this.catalogue,
     required this.onChange,
     required this.onLogout,
+    required this.onDeleted,
   });
   final Api api;
   final Json profile;
   final Json catalogue;
   final ValueChanged<Json> onChange;
   final Future<void> Function() onLogout;
+  final Future<void> Function() onDeleted;
 
   @override
   State<ProfileTab> createState() => _ProfileTabState();
@@ -338,6 +371,73 @@ class ProfileTab extends StatefulWidget {
 
 class _ProfileTabState extends State<ProfileTab> {
   bool _uploading = false;
+  bool _changingAccount = false;
+
+  Future<void> _visibility(bool visible) async {
+    setState(() => _changingAccount = true);
+    try {
+      final profile = await widget.api.call(
+        'PUT',
+        '/users/me/visibility',
+        body: {'visible': visible},
+      );
+      if (mounted) widget.onChange(profile);
+    } catch (error) {
+      if (mounted) showError(context, error);
+    } finally {
+      if (mounted) setState(() => _changingAccount = false);
+    }
+  }
+
+  Future<void> _deleteAccount() async {
+    var password = '';
+    final demo = widget.profile['demo'] == true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Удалить аккаунт?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Анкета, фото, реакции и связанные чаты будут удалены.'),
+            if (!demo) ...[
+              const SizedBox(height: 12),
+              TextField(
+                obscureText: true,
+                decoration: const InputDecoration(labelText: 'Текущий пароль'),
+                onChanged: (value) => password = value,
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Удалить аккаунт'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    setState(() => _changingAccount = true);
+    try {
+      await widget.api.call(
+        'DELETE',
+        '/users/me',
+        body: {'confirm': true, if (!demo) 'password': password},
+      );
+      await widget.onDeleted();
+    } catch (error) {
+      if (mounted) showError(context, error);
+    } finally {
+      if (mounted) setState(() => _changingAccount = false);
+    }
+  }
 
   Future<void> _photo({bool remove = false}) async {
     if (_uploading) return;
@@ -401,7 +501,7 @@ class _ProfileTabState extends State<ProfileTab> {
     final theme = Theme.of(context);
     final profile = widget.profile;
     final completion = profile['completion'] as int;
-    final active = profile['status'] == 'ACTIVE';
+    final filled = (profile['completion_tasks'] as List).isEmpty;
     return PageWidth(
       width: 730,
       child: ListView(
@@ -448,7 +548,7 @@ class _ProfileTabState extends State<ProfileTab> {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  active
+                  filled
                       ? '${profile['name']}, ${profile['age']}'
                       : 'Заполните анкету',
                   style: theme.textTheme.titleLarge,
@@ -461,7 +561,7 @@ class _ProfileTabState extends State<ProfileTab> {
                   onPressed: _edit,
                   icon: const Icon(Icons.edit_outlined),
                   label: Text(
-                    active ? 'Редактировать анкету' : 'Заполнить анкету',
+                    filled ? 'Редактировать анкету' : 'Заполнить анкету',
                   ),
                 ),
               ],
@@ -493,7 +593,7 @@ class _ProfileTabState extends State<ProfileTab> {
                     ],
                   ),
                 ),
-                if (!active) ...[
+                if (!filled) ...[
                   const SizedBox(height: 8),
                   const Text(
                     'Укажите имя, город, описание от 20 символов и минимум три интереса.',
@@ -541,8 +641,46 @@ class _ProfileTabState extends State<ProfileTab> {
             ),
           ),
           const SizedBox(height: 12),
+          Panel(
+            padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 12),
+            child: Column(
+              children: [
+                SwitchListTile(
+                  title: const Text('Показывать анкету'),
+                  subtitle: const Text(
+                    'На паузе текущие чаты остаются доступны.',
+                  ),
+                  value: profile['visible'] == true,
+                  onChanged: _changingAccount ? null : _visibility,
+                ),
+                if (profile['moderator'] == true)
+                  ListTile(
+                    leading: const Icon(Icons.flag_outlined),
+                    title: const Text('Очередь жалоб'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => ModerationPage(api: widget.api),
+                      ),
+                    ),
+                  ),
+                ListTile(
+                  leading: const Icon(Icons.delete_outline),
+                  title: const Text('Удалить аккаунт'),
+                  onTap: _changingAccount ? null : _deleteAccount,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
           TextButton.icon(
-            onPressed: widget.onLogout,
+            onPressed: () async {
+              try {
+                await widget.onLogout();
+              } catch (error) {
+                if (context.mounted) showError(context, error);
+              }
+            },
             icon: const Icon(Icons.logout),
             label: const Text('Выйти'),
           ),

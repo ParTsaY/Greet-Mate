@@ -21,7 +21,9 @@ class ApiException implements Exception {
 class Api {
   final _client = http.Client();
   String? token;
+  String? accountId;
   String? profileVersion;
+  VoidCallback? onUnauthorized;
 
   static const _override = String.fromEnvironment('API_BASE_URL');
   static final _base = _override.isNotEmpty
@@ -32,6 +34,7 @@ class Api {
 
   Map<String, String> get headers => {
     if (token != null) 'Authorization': 'Bearer $token',
+    'X-Greet-Account': ?accountId,
   };
 
   Uri uri(String path, [Map<String, String>? query]) =>
@@ -51,6 +54,7 @@ class Api {
       throw const ApiException('Не удалось подключиться к серверу.');
     }
     if (result.statusCode >= 400) {
+      if (result.statusCode == 401) onUnauthorized?.call();
       var message = 'Запрос не выполнен. Повторите попытку.';
       try {
         final detail =
@@ -82,6 +86,10 @@ class Api {
     bool versioned = false,
   }) async {
     final request = http.Request(method, uri(path, query));
+    if (kIsWeb &&
+        const {'/auth/login', '/auth/register', '/auth/demo'}.contains(path)) {
+      request.headers['X-Greet-Session'] = 'cookie';
+    }
     if (body != null) {
       request.headers['Content-Type'] = 'application/json; charset=utf-8';
       request.bodyBytes = utf8.encode(jsonEncode(body));
@@ -90,7 +98,9 @@ class Api {
       request.headers['If-Match'] = profileVersion!;
     }
     final result = await _run(request);
-    if (path == '/users/me') profileVersion = result.headers['etag'];
+    if (path == '/users/me' || path == '/users/me/visibility') {
+      profileVersion = result.headers['etag'];
+    }
     return result.bodyBytes.isEmpty
         ? {}
         : jsonDecode(utf8.decode(result.bodyBytes)) as Json;
